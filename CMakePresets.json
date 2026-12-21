@@ -1,0 +1,30 @@
+{
+  "version": 4,
+  "configurePresets": [
+    {
+      "name": "win-x64-ninja-release",
+      "displayName": "Windows x64 Ninja Release (CUDA sm_120)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win-x64-ninja-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "120"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win-x64-ninja-release",
+      "configurePreset": "win-x64-ninja-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "win-x64-ninja-release",
+      "configurePreset": "win-x64-ninja-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
