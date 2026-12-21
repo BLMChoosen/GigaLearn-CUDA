@@ -1,0 +1,131 @@
+{
+  "skills": {
+    "architecture-decision-records": {
+      "commit": "9b7e23a38c2224c4e5d04bcda73b690a529f9e97",
+      "computedHash": "91ce0d21af91eb510f2deabda57e95bb84584593a2e1ea8a873122d2a582357f",
+      "skillPath": "plugins/documentation-generation/skills/architecture-decision-records/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "architecture-patterns": {
+      "commit": "9b7e23a38c2224c4e5d04bcda73b690a529f9e97",
+      "computedHash": "bfd02e3b52c08838d3a93ac17def96318a41a00f77798f162bfb78669d38e713",
+      "skillPath": "plugins/backend-development/skills/architecture-patterns/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "cmake": {
+      "commit": "92ded2dd7e5bd291ad798571dfca5b226b229a2c",
+      "computedHash": "73b0f1e334e5e5d5cb50460fa71e35e6029fab5f56a4a91b83a5d0af597d7a52",
+      "skillPath": "skills/build-systems/cmake/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
+    },
+    "compute-sanitizer-diagnose-cuda-bugs": {
+      "commit": "9ff0dca919ab638204b82ecafdfb011d075d10e5",
+      "computedHash": "509d77bcdc301a7934afbc04c304d7228985513dd7e230da27dcdb5bb8760673",
+      "skillPath": "skills/compute-sanitizer-diagnose-cuda-bugs/SKILL.md",
+      "source": "NVIDIA/skills",
+      "sourceType": "github"
+    },
+    "cpp-coding-standards": {
+      "commit": "2cf567c031dc11b42375b90924b6bbeed6bed43e",
+      "computedHash": "324ceea2c562f3eff848d258ba84318caf1e353ccce862e85ab4275486e72f1e",
+      "skillPath": "skills/cpp-coding-standards/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "cpp-testing": {
+      "commit": "2cf567c031dc11b42375b90924b6bbeed6bed43e",
+      "computedHash": "09d2c32374ed6bdabede7a48b389ef8fc3f9e0b0dc2fa87deacd449fd9b7edf1",
+      "skillPath": "skills/cpp-testing/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "cuda": {
+      "commit": "92ded2dd7e5bd291ad798571dfca5b226b229a2c",
+      "computedHash": "c0402887d3cc6db42f6113f0c75858d93c2d720337d954309afb41da8b9c90a9",
+      "skillPath": "skills/gpu/cuda/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
+    },
+    "cuda-profiling": {
+      "commit": "92ded2dd7e5bd291ad798571dfca5b226b229a2c",
+      "computedHash": "4a3fd3ecb03e8e01b89c051ec8646f0403138ea4d8e1433d23e134bbde60793d",
+      "skillPath": "skills/gpu/cuda-profiling/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
+    },
+    "cuda-streams": {
+      "commit": "f00f0713e4b6ae41b9f55687a3081dd319e2e71b",
+      "computedHash": "5ed90e57c2561f9e863eb7eb61589dd257137338d84943ae24b2ea31bd61d1da",
+      "skillPath": ".agents/skills/cuda-streams/SKILL.md",
+      "source": "pytorch/pytorch",
+      "sourceType": "github"
+    },
+    "document-public-apis": {
+      "commit": "f00f0713e4b6ae41b9f55687a3081dd319e2e71b",
+      "computedHash": "86dcce8be61414d1fe8867b000fa42a7177b4fd69f3c727aa31068cc43faf56a",
+      "skillPath": ".agents/skills/document-public-apis/SKILL.md",
+      "source": "pytorch/pytorch",
+      "sourceType": "github"
+    },
+    "documentation": {
+      "commit": "cda82fc853026cda5cfac488ea6d931cf5c89859",
+      "computedHash": "d401429502dcfb37aadfbeddcc3577a9618c393555d305c56821800570dcd1ed",
+      "skillPath": "engineering/skills/documentation/SKILL.md",
+      "source": "anthropics/knowledge-work-plugins",
+      "sourceType": "github"
+    },
+    "modern-cpp": {
+      "commit": "c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5",
+      "computedHash": "33d005f91709c390b9bfe1da5fe5268307f04855afc967d5b7fb544f501b7425",
+      "skillPath": "plugins/modern-cpp/skills/modern-cpp/SKILL.md",
+      "source": "trailofbits/skills",
+      "sourceType": "github"
+    },
+    "nemo-mbridge-perf-cuda-graphs": {
+      "commit": "9ff0dca919ab638204b82ecafdfb011d075d10e5",
+      "computedHash": "726ceb5a0d875556adbdfb4039a9602f2c2f9fc3c8d0372ff49d6186dcbf6f09",
+      "skillPath": "skills/nemo-mbridge-perf-cuda-graphs/SKILL.md",
+      "source": "NVIDIA/skills",
+      "sourceType": "github"
+    },
+    "profile-model": {
+      "commit": "15ea40020f7ab0ad6645f78dca3b5634383e93c9",
+      "computedHash": "83c8ad9b85ba24a436f2e4595c252f1ae82510cf43c32e63db00bc59aee56755",
+      "skillPath": "skills/profile-model/SKILL.md",
+      "source": "meta-pytorch/skills",
+      "sourceType": "github"
+    },
+    "pufferlib": {
+      "commit": "3a8472fa2cf869ed66292ca31a2a81bd18af1366",
+      "computedHash": "2796d4706be304f3c0b18e392ffac59213bacfc03548ec35287f39e632c89f1f",
+      "skillPath": "cli-tool/components/skills/scientific/pufferlib/SKILL.md",
+      "source": "davila7/claude-code-templates",
+      "sourceType": "github"
+    },
+    "pytorch-patterns": {
+      "commit": "2cf567c031dc11b42375b90924b6bbeed6bed43e",
+      "computedHash": "27f10c0703d3673e050b2200d12aafdc1542352a13d5a2ba6511a7fd31e370fd",
+      "skillPath": "skills/pytorch-patterns/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "rl-policy-optimization": {
+      "commit": "be4ba4755bf1b52220f25e13b2293b5956590070",
+      "computedHash": "e5bf8dfd8b4d08a05d3b9dade95f0324a61b80ac5b7b01cef3ce6c990bdcc1b1",
+      "skillPath": "researchclaw/skills/builtin/domain/rl-policy-optimization/SKILL.md",
+      "source": "aiming-lab/AutoResearchClaw",
+      "sourceType": "github"
+    },
+    "technical-documentation": {
+      "commit": "a060189f9381540537d899f44761ed08e5e7fa53",
+      "computedHash": "f7a22ff108d1b2df3b04e318085cfd659cba1b8571e833149ddfbbc56805f56e",
+      "skillPath": "technical-documentation/SKILL.md",
+      "source": "wondelai/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
