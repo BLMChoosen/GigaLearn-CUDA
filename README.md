@@ -10,6 +10,10 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg)]()
 
+<br>
+
+<img src="assets/banner.png" alt="GigaLearn-CUDA Banner" width="800"/>
+
 <p align="center">
   The third pillar of the GPU Rocket League RL ecosystem alongside <a href="../RocketSim">RocketSim-CUDA</a> and <a href="../RLGym-CUDA">RLGym-CUDA</a>: a clean-room, open-source C++20/CUDA reimplementation inspired by <a href="https://github.com/ZealanL/GigaLearnCPP-Leak">GigaLearnCPP</a> that executes <strong>rollout, observations, rewards, action masking, policy inference, GAE, and PPO updates 100% in GPU VRAM</strong> directly on <code>rocketsim_cuda::SimContext</code> pointers.
 </p>
