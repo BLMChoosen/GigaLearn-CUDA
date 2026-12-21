@@ -1,0 +1,67 @@
+# Build directories & CMake
+build/
+out/
+x86/
+x64/
+Release/
+Debug/
+_deps/
+CMakeLists.txt.user
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+CMakeSettings.json
+CMakeUserPresets.json
+Testing/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+
+# Ninja
+.ninja*
+build.ninja
+
+# Compiled binaries, libraries & debug symbols
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.exp
+*.exe
+*.pdb
+*.ilk
+*.tmp
+*.pyd
+
+# Model checkpoints & LibTorch exports
+checkpoints/
+*.lt
+*.pt
+*.pth
+
+# Profiling outputs (Nsight)
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+
+# Logs & temporary files
+logs/
+*.log
+
+# IDEs & OS
+.vs/
+.vscode/
+.idea/
+*.vcxproj
+*.vcxproj.filters
+*.sln
+*.filters
+*.user
+.DS_Store
+Thumbs.db
+Desktop.ini
