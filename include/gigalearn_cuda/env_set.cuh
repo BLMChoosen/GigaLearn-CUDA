@@ -62,6 +62,29 @@ public:
     [[nodiscard]] uint8_t* reset_mask() noexcept { return reset_mask_.data(); }
     [[nodiscard]] const uint8_t* reset_mask() const noexcept { return reset_mask_.data(); }
 
+    [[nodiscard]] const uint32_t* delta_touches() const noexcept {
+        return event_buffers_.delta_touches.data();
+    }
+    [[nodiscard]] const uint32_t* delta_shots() const noexcept {
+        return event_buffers_.delta_shots.data();
+    }
+    [[nodiscard]] const uint32_t* delta_saves() const noexcept {
+        return event_buffers_.delta_saves.data();
+    }
+    [[nodiscard]] const uint32_t* delta_goals() const noexcept {
+        return event_buffers_.delta_goals.data();
+    }
+    [[nodiscard]] const uint32_t* delta_assists() const noexcept {
+        return event_buffers_.delta_assists.data();
+    }
+    [[nodiscard]] const uint8_t* is_goal() const noexcept {
+        return sim_ctx_->GetArenaState().is_goal;
+    }
+    [[nodiscard]] const uint8_t* scoring_team() const noexcept {
+        return sim_ctx_->GetArenaState().scoring_team;
+    }
+    [[nodiscard]] int device_index() const noexcept { return device_index_; }
+
     [[nodiscard]] curandStatePhilox4_32_10_t* rng_states() noexcept { return rng_states_.data(); }
     [[nodiscard]] const curandStatePhilox4_32_10_t* rng_states() const noexcept {
         return rng_states_.data();
@@ -87,6 +110,7 @@ private:
     // sim_ctx_ and all DeviceBuffer allocations.
     CudaStream stream_;
     GpuEnvSetConfig config_{};
+    int device_index_ = 0;
     uint32_t total_cars_ = 0;
     uint32_t obs_dim_ = 0;
 

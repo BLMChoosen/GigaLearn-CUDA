@@ -36,6 +36,7 @@ GpuEnvSet::GpuEnvSet(const GpuEnvSetConfig& config)
     , config_(config)
 {
     validate_config(config_);
+    GIGALEARN_CUDA_CHECK(cudaGetDevice(&device_index_));
 
     total_cars_ = config_.num_envs * config_.cars_per_env;
     obs_dim_ = compute_obs_dim(config_.cars_per_env, config_.obs_config);
@@ -81,6 +82,7 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
 
         stream_ = std::move(other.stream_);
         config_ = other.config_;
+        device_index_ = other.device_index_;
         total_cars_ = other.total_cars_;
         obs_dim_ = other.obs_dim_;
 
