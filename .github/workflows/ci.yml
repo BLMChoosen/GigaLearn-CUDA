@@ -119,3 +119,59 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --preset win-x64-ninja-release-torch --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Hosted Linux full compile validation (no GPU required)
+  #
+  # Validates the Linux sources: POSIX RocketSimVis sockets, linux-x64-ninja-release-torch
+  # preset (sm_89 for RTX 4000 Ada / L40S), sibling RocketSim integration, LibTorch
+  # 2.16.0+cu134, and the NCCL multi-GPU path. Only compilation is checked here; GPU
+  # execution (ctest / training) runs on the self-hosted GPU runner or on the Linux server.
+  # ---------------------------------------------------------------------------
+  build-linux-full:
+    name: Build Full Linux (Ubuntu 24.04, CUDA 13.4, LibTorch cu134, NCCL)
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.4.1-devel-ubuntu24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install bootstrap tools (git + curl + CA certs)
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates
+
+      - name: Checkout GigaLearn-CUDA
+        uses: actions/checkout@v4
+
+      - name: Install toolchain deps + Python venv + NCCL
+        shell: bash
+        run: |
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build \
+            python3 python3-venv python3-pip unzip pkg-config software-properties-common
+          add-apt-repository -y universe
+          apt-get update
+          apt-get install -y --no-install-recommends libnccl2 libnccl-dev
+          python3 -m venv /opt/giga-venv
+          /opt/giga-venv/bin/pip install --no-cache-dir nanobind numpy pytest
+          echo "/opt/giga-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Clone sibling RocketSim-CUDA
+        shell: bash
+        run: git clone --depth 1 https://github.com/BLMChoosen/RocketSim-CUDA.git ../RocketSim
+
+      - name: Install LibTorch 2.16.0+cu134 (Linux)
+        shell: bash
+        run: |
+          curl -fL "https://download.pytorch.org/libtorch/cu134/libtorch-shared-with-deps-2.16.0%2Bcu134.zip" -o /tmp/libtorch.zip
+          unzip -q /tmp/libtorch.zip -d /opt
+          rm -f /tmp/libtorch.zip
+          echo "LD_LIBRARY_PATH=/opt/libtorch/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Configure and build Linux trainer + tests (TORCH=ON, NCCL=ON, compile-only)
+        shell: bash
+        run: |
+          cmake --preset linux-x64-ninja-release-torch \
+            -DCMAKE_PREFIX_PATH=/opt/libtorch \
+            -DGIGALEARN_ENABLE_NCCL=ON
+          cmake --build --preset linux-x64-ninja-release-torch -j"$(nproc)"
