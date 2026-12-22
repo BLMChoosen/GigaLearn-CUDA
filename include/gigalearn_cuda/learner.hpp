@@ -1,0 +1,93 @@
+#pragma once
+
+#include "gigalearn_cuda/env_set.cuh"
+#include "gigalearn_cuda/experience_buffer.hpp"
+#include "gigalearn_cuda/ppo_learner.hpp"
+#include "gigalearn_cuda/torch_env_view.hpp"
+#include "gigalearn_cuda/welford_stat.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+namespace gigalearn_cuda {
+
+struct LearnerConfig {
+    GpuEnvSetConfig env_config{};
+    PPOLearnerConfig ppo{};
+    std::string mode = "1v1";
+    int64_t total_steps = 2'000'000;
+    bool normalize_obs = false;
+    float min_obs_std = 0.1f;
+    float max_obs_mean_range = 3.0f;
+    bool normalize_rewards = false;
+    bool trunc_bootstrap = true;
+    std::filesystem::path save_path{};
+    std::filesystem::path resume_path{};
+    int64_t log_interval_updates = 1;
+};
+
+struct TrainSummary {
+    int64_t updates = 0;
+    int64_t global_steps = 0;
+    int64_t env_steps = 0;
+    int64_t total_touches = 0;
+    int64_t total_goals = 0;
+    double sps_env = 0.0;
+    double sps_train = 0.0;
+    float mean_reward = 0.0f;
+    float policy_loss = 0.0f;
+    float value_loss = 0.0f;
+    float entropy = 0.0f;
+    float approx_kl = 0.0f;
+    float clip_fraction = 0.0f;
+    double vram_allocated_mb = 0.0;
+    double vram_driver_used_mb = 0.0;
+};
+
+class Learner {
+public:
+    explicit Learner(LearnerConfig config);
+
+    Learner(const Learner&) = delete;
+    Learner& operator=(const Learner&) = delete;
+    Learner(Learner&&) = delete;
+    Learner& operator=(Learner&&) = delete;
+    ~Learner() noexcept;
+
+    TrainSummary run();
+
+    void save_checkpoint(const std::filesystem::path& folder) const;
+    void load_checkpoint(const std::filesystem::path& folder);
+
+    [[nodiscard]] const LearnerConfig& config() const noexcept { return config_; }
+    [[nodiscard]] GpuEnvSet& env_set() noexcept { return *env_set_; }
+    [[nodiscard]] const GpuEnvSet& env_set() const noexcept { return *env_set_; }
+    [[nodiscard]] PPOLearner& ppo() noexcept { return *ppo_; }
+    [[nodiscard]] const PPOLearner& ppo() const noexcept { return *ppo_; }
+    [[nodiscard]] int64_t current_update() const noexcept { return current_update_; }
+    [[nodiscard]] int64_t global_steps() const noexcept { return global_steps_; }
+    [[nodiscard]] int64_t env_steps() const noexcept { return env_steps_; }
+    [[nodiscard]] int64_t total_touches() const noexcept { return total_touches_; }
+    [[nodiscard]] int64_t total_goals() const noexcept { return total_goals_; }
+
+private:
+    LearnerConfig config_{};
+
+    // ADR-003 strict RAII order: env_set_ declared FIRST -> destroyed LAST.
+    std::unique_ptr<GpuEnvSet> env_set_;
+    std::unique_ptr<TorchEnvView> env_view_;
+    std::unique_ptr<ExperienceBuffer> buffer_;
+    std::unique_ptr<WelfordStat> return_stat_;
+    std::unique_ptr<BatchedWelfordStat> obs_stat_;
+    std::unique_ptr<PPOLearner> ppo_;
+
+    int64_t current_update_ = 0;
+    int64_t global_steps_ = 0;
+    int64_t env_steps_ = 0;
+    int64_t total_touches_ = 0;
+    int64_t total_goals_ = 0;
+};
+
+} // namespace gigalearn_cuda

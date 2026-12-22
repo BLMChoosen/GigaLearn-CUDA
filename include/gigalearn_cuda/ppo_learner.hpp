@@ -1,0 +1,118 @@
+#pragma once
+
+#include "gigalearn_cuda/experience_buffer.hpp"
+#include "gigalearn_cuda/models.hpp"
+
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <filesystem>
+
+namespace gigalearn_cuda {
+
+struct PPOLearnerConfig {
+    int64_t rollout_steps = 32;
+    int64_t minibatch_size = 4096;
+    int epochs = 4;
+    double policy_lr = 3e-4;
+    double critic_lr = 3e-4;
+    float gamma = 0.99f;
+    float gae_lambda = 0.95f;
+    float clip_coef = 0.2f;
+    float ent_coef = 0.01f;
+    float vf_coef = 0.5f;
+    float max_grad_norm = 0.5f;
+    float policy_temperature = 1.0f;
+    float reward_clip_range = 0.0f;
+    bool normalize_advantages = true;
+    bool mask_entropy = false;
+    bool normalize_entropy = false;
+    bool deterministic = false;
+    bool clip_vloss = false;
+
+    PartialModelConfig shared_head{};
+    PartialModelConfig policy{
+        {256, 256},
+        ModelActivationType::Tanh,
+        ModelOptimType::Adam,
+        ModelInitType::Orthogonal,
+        false,
+        true,
+        1e-5};
+    PartialModelConfig critic{
+        {256, 256},
+        ModelActivationType::Tanh,
+        ModelOptimType::Adam,
+        ModelInitType::Orthogonal,
+        false,
+        true,
+        1e-5};
+};
+
+struct PPOMetrics {
+    float policy_loss = 0.0f;
+    float value_loss = 0.0f;
+    float entropy = 0.0f;
+    float approx_kl = 0.0f;
+    float clip_fraction = 0.0f;
+    int64_t num_minibatches = 0;
+};
+
+class PPOLearner {
+public:
+    PPOLearner(
+        int64_t obs_dim,
+        int64_t num_actions,
+        PPOLearnerConfig config,
+        torch::Device device);
+
+    PPOLearner(const PPOLearner&) = delete;
+    PPOLearner& operator=(const PPOLearner&) = delete;
+    PPOLearner(PPOLearner&&) = delete;
+    PPOLearner& operator=(PPOLearner&&) = delete;
+    ~PPOLearner() = default;
+
+    static void make_models(
+        bool make_critic,
+        int64_t obs_dim,
+        int64_t num_actions,
+        const PartialModelConfig& shared_head_config,
+        const PartialModelConfig& policy_config,
+        const PartialModelConfig& critic_config,
+        torch::Device device,
+        ModelSet& out_models);
+
+    void infer_actions_and_values(
+        const torch::Tensor& obs,
+        const torch::Tensor& action_masks,
+        torch::Tensor& out_actions,
+        torch::Tensor& out_log_probs,
+        torch::Tensor& out_values);
+
+    [[nodiscard]] torch::Tensor infer_critic(const torch::Tensor& obs);
+    [[nodiscard]] torch::Tensor infer_policy_probs(
+        const torch::Tensor& obs,
+        const torch::Tensor& action_masks);
+
+    PPOMetrics learn(ExperienceBuffer& buffer);
+
+    void save_to(const std::filesystem::path& folder) const;
+    void load_from(const std::filesystem::path& folder);
+    void set_learning_rates(double policy_lr, double critic_lr);
+
+    [[nodiscard]] int64_t obs_dim() const noexcept { return obs_dim_; }
+    [[nodiscard]] int64_t num_actions() const noexcept { return num_actions_; }
+    [[nodiscard]] const PPOLearnerConfig& config() const noexcept { return config_; }
+    [[nodiscard]] torch::Device device() const noexcept { return device_; }
+    [[nodiscard]] ModelSet& models() noexcept { return models_; }
+    [[nodiscard]] const ModelSet& models() const noexcept { return models_; }
+
+private:
+    int64_t obs_dim_ = 0;
+    int64_t num_actions_ = 0;
+    PPOLearnerConfig config_{};
+    torch::Device device_;
+    ModelSet models_;
+};
+
+} // namespace gigalearn_cuda
