@@ -4,7 +4,7 @@
 
 **Zero-Copy Native C++20 / CUDA / LibTorch PPO Engine over `RocketSim-CUDA`**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-brightgreen.svg)]()
+[![Release](https://img.shields.io/badge/Release-v1.1.0-brightgreen.svg)]()
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](https://en.cppreference.com/w/cpp/20)
 [![CUDA](https://img.shields.io/badge/CUDA-13.4%20(sm__120)-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
 [![CMake](https://img.shields.io/badge/CMake-3.24%2B%20%7C%20Ninja-064F8C?logo=cmake&logoColor=white)](https://cmake.org/)
@@ -98,6 +98,25 @@
 
 ---
 
+## Phase 4 (`v1.1.0`) - SSL Harness, Aerial Curriculum, LLM Supervisor & Linux Multi-GPU
+
+- **Aerial curriculum (GPU, Philox, CUDA-Graph safe):** `ShotStrikerState`, `SaveDefenseState`, `AerialState`, `AirDribbleSetupState`, `DoubleTapSetupState`, `WallPlayState` next to Kickoff/Fuzzed/Random. `--state-setter weighted` samples a mutator per reset on the device from `mutator_weights`.
+- **`ReplayStateSetter`:** flat `GLR1` binary (`ground|aerial|wall|save|pre_goal` buckets) uploaded once to VRAM (`--replay-file`); built with `tools/prepare_replays.py` (`.npy/.npz/.replay` or `--generate-synthetic N`).
+- **New fused rewards (runtime weights):** `AirTouch`, `AirDribble`, `BallSpeed`, `BoostPickup`, `SaveBoost`, `Demo`, plus configurable `ZeroSum` / team `Spirit` for 2v2/3v3.
+- **Configurable network:** `--hidden-dim 256|512|1024`, `--num-layers`, `--layer-norm` (defaults stay `256x256`, checkpoint compatible).
+- **Dynamic `config.json` (`--config`):** lightweight C++ JSON parser, strict validation/clamping (`NaN`/`Inf` rejected), hot-reload between updates. See [docs/CONFIG_SCHEMA.md](docs/CONFIG_SCHEMA.md).
+- **Reward-invariant `metrics.jsonl` (`--metrics-file`)** and **`tools/supervisor.py`** (cooldown, 1-2 small edits per window, `decision_log.md`, auto-rollback to the best-ELO checkpoint, `--dry-run`/rule/LLM modes).
+- **Linux + multi-GPU:** POSIX `RocketSimVis` sockets, `linux-x64-ninja-release[-torch]` presets, `device_id` everywhere, optional NCCL (`-DGIGALEARN_ENABLE_NCCL=ON`, no-op when OFF), `--rank/--local-rank/--world-size`. See [docs/DEPLOY_LINUX_MULTIGPU.md](docs/DEPLOY_LINUX_MULTIGPU.md).
+
+```powershell
+python tools\prepare_replays.py --generate-synthetic 4000 --mode 1v1 --output synth.bin
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v1 --num-envs 256 --rollout-steps 32 `
+  --total-steps 400000 --minibatch-size 4096 --state-setter weighted --replay-file synth.bin `
+  --config docs\example_config.json --metrics-file metrics.jsonl --cuda-graph --hidden-dim 512 --layer-norm
+python -m pytest tests\python -q
+```
+
+CTest: `4/4` (`TORCH=OFF`, adds `gigalearn_cuda_phase4`) and `6/6` (`TORCH=ON`, adds `gigalearn_cuda_phase4_torch`); `pytest tests/python` `12/12`.
 ## Release `v1.0.0` & CTest Summary
 
 Verified on `NVIDIA GeForce RTX 5060` (`sm_120`, Driver `621.24`, CUDA `13.4`, VS `18.9.2`, LibTorch `2.16.0+cu134`):
@@ -258,6 +277,8 @@ GigaLearn-CUDA/
 ## Documentation
 
 - **[Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Verified Phase 1–3 rollout (`1v1`, `2v2`) and PPO training (`1v0`, `1v1`, `--cuda-graph`, `--amp bf16|fp16`, `--self-play --elo`) RTX 5060 measurements, `compute-sanitizer` Windows host evidence, comparison against `RLGym-CUDA`, and reproducible PowerShell 5.1 commands.
+- **[Config Schema (`docs/CONFIG_SCHEMA.md`)](docs/CONFIG_SCHEMA.md)** - `config.json` fields, clamp ranges, `metrics.jsonl` and `GLR1` replay format.
+- **[Linux Multi-GPU Deploy (`docs/DEPLOY_LINUX_MULTIGPU.md`)](docs/DEPLOY_LINUX_MULTIGPU.md)** - Ubuntu, 2x RTX 4000 Ada, NCCL, supervisor.
 - **[Environment & Toolchain Audit (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)** — Verified MSVC/CUDA/CMake/Ninja/RTX 5060 versions, standalone `2.16.0+cu134` LibTorch setup, `RLGym-CUDA\.venv` CUDA 12.8 ABI incompatibility analysis, CMake target isolation, and `RocketSim-CUDA` consumption details.
 - **[Architecture & Symbol Mapping (`docs/ARCHITECTURE_MAPPING.md`)](docs/ARCHITECTURE_MAPPING.md)** — Symbol-verified 1:1 mapping from `GigaLearn-Original` (`GGL` and `RLGC`) to `RocketSim-CUDA` SoA pointers (`SimContext`, `BallStateSoA`, `CarStateSoA`, `ArenaStateSoA`, `CarControlsSoA`, `GameEventTracker*`) and `RLGym-CUDA` GPU lessons.
 - **[Architecture Decision Records (`docs/DECISIONS.md`)](docs/DECISIONS.md)** — ADRs (`ADR-001` through `ADR-007`) covering the C++20/CUDA/LibTorch stack, `RocketSim-CUDA` integration, caller-owned `cudaStream_t`, monolithic CUDA Graph capture, mixed-precision `bf16`/`fp16`, and native `RocketSimVis` + `PolicyVersionManager`.

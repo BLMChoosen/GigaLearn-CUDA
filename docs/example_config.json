@@ -1,0 +1,1 @@
+{"version":1,"mutator_weights":{"kickoff":0.2,"random":0.1,"shot_striker":0.15,"save_defense":0.1,"aerial":0.15,"air_dribble":0.1,"double_tap":0.05,"wall_play":0.05,"replay":0.1},"reward_weights":{"goal":10,"touch":1,"air_touch":0.5,"air_dribble":0.3,"ball_speed":0.05,"boost_pickup":0.05,"demo":0.2},"ppo":{"lr":0.0003,"ent_coef":0.01,"epochs":2,"minibatch_size":8192}}

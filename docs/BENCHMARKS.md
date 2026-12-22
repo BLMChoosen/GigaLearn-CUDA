@@ -159,3 +159,32 @@ if ($LASTEXITCODE -ne 0) { throw "CTest (TORCH) failed" }
 ```
 
 Run `.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --help` or `.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --help` to inspect all supported CLI flags.
+
+---
+
+## Phase 4 (`v1.1.0`) Weighted Aerial Curriculum Run (RTX 5060, `2026-12-22`)
+
+Command (Windows PowerShell 5.1, `win-x64-ninja-release-torch`):
+
+```powershell
+python tools\prepare_replays.py --generate-synthetic 4000 --mode 1v1 --output synth.bin
+gigalearn_cuda_train.exe --mode 1v1 --num-envs 256 --rollout-steps 32 --total-steps 400000 `
+  --minibatch-size 4096 --state-setter weighted --replay-file synth.bin --config config.json `
+  --metrics-file metrics.jsonl --cuda-graph --hidden-dim 512 --layer-norm `
+  --self-play --elo --elo-interval 8 --save-versions --versions-dir versions --save ckpt
+```
+
+| Metric | Result |
+| :--- | :--- |
+| Updates / steps | `33` / `401,408` |
+| `sps_env` (CUDA Graph rollout bursts) | `~500k` (`~250k` incl. snapshot/ELO updates) |
+| `sps_train` | `~125k - 175k` agent/s (`512x2` + LayerNorm) |
+| `metrics.jsonl` | `33` rows, all `21` required keys present, no `NaN`/`Inf`, `nan_count = 0` |
+| VRAM (`vram_mb`) | `1449.75 -> 1491.75` MB (growth only while self-play snapshots/ELO buffers are first created, then flat) |
+| `explained_variance` | `0.65 - 0.91` |
+
+Mutator weights (`kickoff 0.2`, `random 0.1`, `shot_striker 0.15`, `save_defense 0.1`, `aerial 0.15`,
+`air_dribble 0.1`, `double_tap 0.05`, `wall_play 0.05`, `replay 0.1`) and extra reward weights
+(`air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `demo`) were driven entirely from
+`config.json`. Numbers use a tiny synthetic replay file and are a plumbing/stability check, not a
+convergence benchmark. Multi-GPU/NCCL throughput on 2x RTX 4000 Ada has **not** been measured yet.
