@@ -84,6 +84,10 @@ struct TrainSummary {
     double guard_freestyle_score = 0.0;
     uint32_t guard_episodes = 0;
     bool guard_eval_ran = false; // true if a guard eval ran during this run() call
+    bool has_pool = false;
+    int64_t pool_entries = 0;
+    float pool_elo = 1000.0f;
+    float pool_win_rate = -1.0f;
 };
 
 class Learner {

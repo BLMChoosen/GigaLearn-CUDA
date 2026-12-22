@@ -634,6 +634,13 @@ DynamicConfig dynamic_config_from_learner_config(const LearnerConfig& cfg) {
     dyn.reward_weights.zero_sum = rc.touch.zero_sum.enabled;
     dyn.reward_weights.team_spirit = rc.touch.zero_sum.team_spirit;
     dyn.reward_weights.opponent_scale = rc.touch.zero_sum.opponent_scale;
+    dyn.reward_weights.flip_reset = rc.flip_reset.weight;
+    dyn.reward_weights.double_tap = rc.double_tap.weight;
+    dyn.reward_weights.double_tap_goal = rc.double_tap_goal.weight;
+    dyn.reward_weights.musty_flick = rc.musty_flick.weight;
+    dyn.reward_weights.mechanical_goal = rc.mechanical_goal.weight;
+    dyn.reward_weights.air_time = rc.air_time.weight;
+    dyn.penalty_weights.spin_without_touch = rc.penalty_spin_without_touch.weight;
 
     dyn.ppo.lr = cfg.ppo.policy_lr;
     dyn.ppo.policy_lr = cfg.ppo.policy_lr;
@@ -658,6 +665,8 @@ DynamicConfig dynamic_config_from_learner_config(const LearnerConfig& cfg) {
     dyn.self_play.no_touch_timeout = cfg.env_config.terminal_config.use_no_touch
         ? cfg.env_config.terminal_config.no_touch_max_time
         : 0.0f;
+    dyn.self_play.pool_fraction = cfg.policy_versions.pool_fraction;
+    dyn.self_play.pool_sampling = cfg.policy_versions.pool_sampling;
 
     return dyn;
 }
@@ -825,7 +834,8 @@ Learner::Learner(LearnerConfig config)
         config_.policy_versions.save_versions ||
         config_.policy_versions.train_against_old ||
         config_.policy_versions.skill.enabled ||
-        config_.guard_eval.enabled;
+        config_.guard_eval.enabled ||
+        !config_.policy_versions.opponent_pool.empty();
 
     if ((config_.policy_versions.train_against_old || config_.policy_versions.skill.enabled) &&
         (config_.env_config.cars_per_env < 2U || (config_.env_config.cars_per_env % 2U) != 0U))
@@ -893,6 +903,11 @@ Learner::Learner(LearnerConfig config)
             obs_dim,
             num_actions,
             env_view_->device());
+
+        if (!config_.policy_versions.opponent_pool.empty()) {
+            (void)policy_version_manager_->load_opponent_pool(
+                ppo_->models(), config_.mode);
+        }
 
         if (config_.policy_versions.train_against_old) {
             frozen_opponent_models_ = PolicyVersionManager::clone_policy_models(
@@ -991,6 +1006,9 @@ void Learner::save_checkpoint(const std::filesystem::path& folder) const {
         if (!r_ofs.good()) {
             throw std::runtime_error(
                 "Learner::save_checkpoint: failed writing " + ratings_path.string());
+        }
+        if (policy_version_manager_->pool_size() > 0) {
+            policy_version_manager_->save_pool_state(folder);
         }
     }
 
@@ -1092,10 +1110,16 @@ void Learner::apply_dynamic_config_runtime(const DynamicConfig& dyn, bool update
 
     config_.policy_versions.train_against_old_chance = dyn.self_play.chance;
     config_.policy_versions.steps_per_version = dyn.self_play.snapshot_interval;
+    const float pool_fraction = std::clamp(dyn.self_play.pool_fraction, 0.0f, 1.0f);
+    config_.policy_versions.pool_fraction = pool_fraction;
+    config_.policy_versions.pool_sampling = dyn.self_play.pool_sampling;
     if (policy_version_manager_) {
         policy_version_manager_->set_self_play_params(
             dyn.self_play.chance,
             dyn.self_play.snapshot_interval);
+        policy_version_manager_->set_pool_params(
+            pool_fraction,
+            dyn.self_play.pool_sampling);
     }
 }
 
@@ -1296,6 +1320,9 @@ void Learner::load_checkpoint(const std::filesystem::path& folder) {
             r_oss << r_ifs.rdbuf();
             policy_version_manager_->ratings_from_json(r_oss.str());
         }
+        if (policy_version_manager_->pool_size() > 0) {
+            (void)policy_version_manager_->load_pool_state(folder);
+        }
         if (!config_.policy_versions.versions_dir.empty() &&
             std::filesystem::exists(config_.policy_versions.versions_dir))
         {
@@ -1346,6 +1373,10 @@ void Learner::rollback_to_checkpoint(const std::filesystem::path& folder) {
             config_.guard_eval.anchor == GuardEvalConfig::Anchor::Checkpoint) {
             policy_version_manager_->init_or_update_guard_anchor(ppo_->models());
         }
+    }
+
+    if (policy_version_manager_ && policy_version_manager_->pool_size() > 0) {
+        (void)policy_version_manager_->load_pool_state(folder);
     }
 
     if (obs_stat_) {
@@ -1812,11 +1843,15 @@ TrainSummary Learner::run() {
 
         poll_and_apply_dynamic_updates(stream);
 
+        if (policy_version_manager_) {
+            policy_version_manager_->clear_last_selection();
+        }
+
         bool use_self_play = false;
         if (config_.policy_versions.train_against_old &&
             policy_version_manager_ &&
             frozen_opponent_models_ &&
-            !policy_version_manager_->empty())
+            policy_version_manager_->has_opponents())
         {
             std::uniform_real_distribution<float> coin(0.0f, 1.0f);
             if (coin(self_play_rng) < config_.policy_versions.train_against_old_chance) {
@@ -2499,6 +2534,8 @@ TrainSummary Learner::run() {
         // Boundary-only D2H read of mechanic detector counters accumulated during rollout.
         MechanicEventCounters mechanic_counters{};
         env_set_->read_mechanic_counters(mechanic_counters);
+        RewardTermTelemetry reward_term_telemetry{};
+        env_set_->read_reward_term_telemetry(reward_term_telemetry);
 
         if (config_.guard_eval.enabled) {
             ++guard_updates_since_eval_;
@@ -2553,9 +2590,46 @@ TrainSummary Learner::run() {
         const int64_t supersonic_count = supersonic_acc.item<int64_t>();
         const float boost_sum = boost_sum_acc.item<float>();
 
+        const double telemetry_step_denom = std::max(
+            static_cast<double>(mechanic_counters.total_agent_steps), 1.0);
+        const double reward_flip_reset =
+            static_cast<double>(reward_term_telemetry.sum_reward_flip_reset) /
+            telemetry_step_denom;
+        const double reward_double_tap =
+            static_cast<double>(reward_term_telemetry.sum_reward_double_tap) /
+            telemetry_step_denom;
+        const double reward_double_tap_goal =
+            static_cast<double>(reward_term_telemetry.sum_reward_double_tap_goal) /
+            telemetry_step_denom;
+        const double reward_musty_flick =
+            static_cast<double>(reward_term_telemetry.sum_reward_musty_flick) /
+            telemetry_step_denom;
+        const double reward_mechanical_goal =
+            static_cast<double>(reward_term_telemetry.sum_reward_mechanical_goal) /
+            telemetry_step_denom;
+        const double reward_air_time =
+            static_cast<double>(reward_term_telemetry.sum_reward_air_time) /
+            telemetry_step_denom;
+        const double penalty_spin_without_touch =
+            static_cast<double>(reward_term_telemetry.sum_penalty_spin_without_touch) /
+            telemetry_step_denom;
+        int64_t reward_telemetry_nan_count = 0;
+        auto check_reward_telemetry_finite = [&reward_telemetry_nan_count](double v) {
+            if (!std::isfinite(v)) {
+                ++reward_telemetry_nan_count;
+            }
+        };
+        check_reward_telemetry_finite(reward_flip_reset);
+        check_reward_telemetry_finite(reward_double_tap);
+        check_reward_telemetry_finite(reward_double_tap_goal);
+        check_reward_telemetry_finite(reward_musty_flick);
+        check_reward_telemetry_finite(reward_mechanical_goal);
+        check_reward_telemetry_finite(reward_air_time);
+        check_reward_telemetry_finite(penalty_spin_without_touch);
+
         const int64_t total_nan_count =
             ppo_metrics.nan_count + (!std::isfinite(mean_reward) ? 1 : 0) +
-            (!guard_metrics_finite ? 1 : 0);
+            (!guard_metrics_finite ? 1 : 0) + reward_telemetry_nan_count;
 
         const double sps_env = static_cast<double>(active_batch_size) / rollout_sec;
         const double sps_train = static_cast<double>(active_batch_size) / total_sec;
@@ -2631,6 +2705,15 @@ TrainSummary Learner::run() {
             summary.win_rate = summary.has_elo
                 ? skill_result.win_rate
                 : policy_version_manager_->last_win_rate();
+            summary.has_pool = policy_version_manager_->pool_size() > 0;
+            if (summary.has_pool) {
+                summary.pool_entries =
+                    static_cast<int64_t>(policy_version_manager_->pool_size());
+                summary.pool_elo = policy_version_manager_->pool_elo();
+                summary.pool_win_rate = skill_result.pool_ran
+                    ? skill_result.pool_win_rate
+                    : policy_version_manager_->last_pool_win_rate();
+            }
         }
 
         const bool is_final_update = config_.policy_versions.train_against_old
@@ -2760,6 +2843,33 @@ TrainSummary Learner::run() {
             write_json_number_or_null(metrics_ofs, air_time_pct);
             metrics_ofs << ", \"spin_without_touch_pct\": ";
             write_json_number_or_null(metrics_ofs, spin_without_touch_pct);
+            metrics_ofs << ", \"reward_flip_reset\": ";
+            write_json_number_or_null(metrics_ofs, reward_flip_reset);
+            metrics_ofs << ", \"reward_double_tap\": ";
+            write_json_number_or_null(metrics_ofs, reward_double_tap);
+            metrics_ofs << ", \"reward_double_tap_goal\": ";
+            write_json_number_or_null(metrics_ofs, reward_double_tap_goal);
+            metrics_ofs << ", \"reward_musty_flick\": ";
+            write_json_number_or_null(metrics_ofs, reward_musty_flick);
+            metrics_ofs << ", \"reward_mechanical_goal\": ";
+            write_json_number_or_null(metrics_ofs, reward_mechanical_goal);
+            metrics_ofs << ", \"reward_air_time\": ";
+            write_json_number_or_null(metrics_ofs, reward_air_time);
+            metrics_ofs << ", \"penalty_spin_without_touch\": ";
+            write_json_number_or_null(metrics_ofs, penalty_spin_without_touch);
+            if (summary.has_pool && policy_version_manager_) {
+                metrics_ofs << ", \"pool_entries\": " << summary.pool_entries
+                            << ", \"pool_elo\": ";
+                write_json_number_or_null(
+                    metrics_ofs, static_cast<double>(summary.pool_elo));
+                metrics_ofs << ", \"pool_win_rate\": ";
+                write_json_number_or_null(
+                    metrics_ofs, static_cast<double>(summary.pool_win_rate));
+                metrics_ofs << ", \"pool_selected_id\": \""
+                            << json_escape(
+                                   policy_version_manager_->last_selected_opponent_id())
+                            << "\"";
+            }
             if (guard_result.ran) {
                 metrics_ofs << ", \"guard_winrate\": ";
                 write_json_number_or_null(metrics_ofs, static_cast<double>(guard_result.win_rate));
@@ -2825,7 +2935,10 @@ TrainSummary Learner::run() {
             std::printf(
                 " | air_dribble=%llu flip_reset=%llu double_tap=%llu dt_goals=%llu "
                 "musty=%llu mech_goals=%llu mech_goal_pct=%.1f%% air_time_pct=%.1f%% "
-                "spin_no_touch_pct=%.1f%%",
+                "spin_no_touch_pct=%.1f%% reward_flip_reset=%.6g "
+                "reward_double_tap=%.6g reward_double_tap_goal=%.6g "
+                "reward_musty_flick=%.6g reward_mechanical_goal=%.6g "
+                "reward_air_time=%.6g penalty_spin_without_touch=%.6g",
                 static_cast<unsigned long long>(air_dribble_events),
                 static_cast<unsigned long long>(flip_reset_events),
                 static_cast<unsigned long long>(double_tap_events),
@@ -2834,7 +2947,34 @@ TrainSummary Learner::run() {
                 static_cast<unsigned long long>(mechanical_goals),
                 mechanical_goal_pct,
                 air_time_pct,
-                spin_without_touch_pct);
+                spin_without_touch_pct,
+                reward_flip_reset,
+                reward_double_tap,
+                reward_double_tap_goal,
+                reward_musty_flick,
+                reward_mechanical_goal,
+                reward_air_time,
+                penalty_spin_without_touch);
+            if (summary.has_pool) {
+                if (summary.pool_win_rate >= 0.0f) {
+                    std::printf(
+                        " | pool_entries=%lld | pool_elo=%.1f | pool_win_rate=%.1f%%",
+                        static_cast<long long>(summary.pool_entries),
+                        static_cast<double>(summary.pool_elo),
+                        static_cast<double>(summary.pool_win_rate) * 100.0);
+                } else {
+                    std::printf(
+                        " | pool_entries=%lld | pool_elo=%.1f | pool_win_rate=n/a",
+                        static_cast<long long>(summary.pool_entries),
+                        static_cast<double>(summary.pool_elo));
+                }
+                const std::string selected_id = policy_version_manager_
+                    ? policy_version_manager_->last_selected_opponent_id()
+                    : std::string{};
+                if (!selected_id.empty()) {
+                    std::printf(" | pool_selected=%s", selected_id.c_str());
+                }
+            }
             if (guard_result.ran) {
                 std::printf(
                     " | guard_winrate=%.1f%% guard_freestyle=%.4f guard_eps=%u",

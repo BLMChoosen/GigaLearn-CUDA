@@ -7,6 +7,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -73,6 +74,11 @@ struct CliOptions {
     int max_versions = 16;
     bool self_play = false;
     std::optional<float> self_play_chance;
+
+    std::filesystem::path opponent_pool;
+    std::optional<gigalearn_cuda::PoolSampling> pool_sampling;
+    bool pool_skip_incompatible = false;
+    int64_t pool_max_entries = 0;
 
     bool elo = false;
     int64_t elo_interval = 16;
@@ -169,6 +175,10 @@ void print_help(const char* argv0) {
         << "  --max-versions <M>           Maximum retained historical versions (default: 16)\n"
         << "  --self-play                  Enable self-play against frozen historical policies\n"
         << "  --self-play-chance <P>       Probability of self-play update in [0,1] (default: 0.25)\n"
+        << "  --opponent-pool <path>       External opponent pool manifest (pool.json file or directory containing it)\n"
+        << "  --pool-sampling <mode>       Pool sampling: uniform|elo|latest|weighted (default: uniform)\n"
+        << "  --pool-skip-incompatible     Skip incompatible pool entries with a warning\n"
+        << "  --pool-max-entries <N>       Maximum pool entries loaded (0 = unlimited, default 0)\n"
         << "  --elo                        Enable GPU skill/ELO evaluation against old versions\n"
         << "  --elo-interval <U>           Run ELO matches every U updates (default: 16)\n"
         << "  --elo-envs <N>               Parallel arenas for ELO evaluation (default: 64)\n"
@@ -469,6 +479,29 @@ CliOptions parse_cli(int argc, char** argv) {
                 throw std::invalid_argument("--self-play-chance must be in [0, 1]");
             }
             opts.self_play_chance = p;
+        } else if (arg == "--opponent-pool") {
+            const std::filesystem::path p = next_arg(i, argc, argv, arg);
+            if (p.empty()) {
+                throw std::invalid_argument("--opponent-pool path cannot be empty");
+            }
+            opts.opponent_pool = p;
+        } else if (arg == "--pool-sampling") {
+            const std::string v = next_arg(i, argc, argv, arg);
+            try {
+                opts.pool_sampling = gigalearn_cuda::parse_pool_sampling(v);
+            } catch (const std::exception&) {
+                throw std::invalid_argument(
+                    "Invalid --pool-sampling '" + v +
+                    "'. Expected: uniform, elo, latest, weighted");
+            }
+        } else if (arg == "--pool-skip-incompatible") {
+            opts.pool_skip_incompatible = true;
+        } else if (arg == "--pool-max-entries") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 0) {
+                throw std::invalid_argument("--pool-max-entries must be >= 0");
+            }
+            opts.pool_max_entries = v;
         } else if (arg == "--elo") {
             opts.elo = true;
         } else if (arg == "--elo-interval") {
@@ -940,6 +973,7 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
             opts.self_play_chance.value_or(dyn_cfg->self_play.chance);
         cfg.policy_versions.steps_per_version =
             opts.version_every_steps.value_or(dyn_cfg->self_play.snapshot_interval);
+        cfg.policy_versions.pool_fraction = dyn_cfg->self_play.pool_fraction;
 
         if (opts.timeout_seconds.has_value()) {
             cfg.env_config.terminal_config.use_timeout = (*opts.timeout_seconds > 0.0f);
@@ -964,6 +998,21 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
 
         cfg.config_applied_on_init = true;
         cfg.initial_config_version = dyn_cfg->version;
+    }
+
+    if (opts.pool_max_entries >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("--pool-max-entries is too large");
+    }
+    cfg.policy_versions.opponent_pool = opts.opponent_pool;
+    cfg.policy_versions.pool_skip_incompatible = opts.pool_skip_incompatible;
+    cfg.policy_versions.max_pool_entries =
+        static_cast<int>(opts.pool_max_entries);
+    cfg.policy_versions.pool_sampling = opts.pool_sampling.value_or(
+        dyn_cfg ? dyn_cfg->self_play.pool_sampling
+                : gigalearn_cuda::PoolSampling::Uniform);
+    if (!dyn_cfg) {
+        cfg.policy_versions.pool_fraction = 0.0f;
     }
 
     const auto act_type = parse_activation(opts.activation);
