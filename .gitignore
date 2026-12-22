@@ -53,6 +53,21 @@ checkpoints/
 logs/
 *.log
 
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local training / validation artifacts
+config.json
+metrics.jsonl
+decision_log.md
+rollback_state.json
+rollback_request.json
+versions/
+ckpt/
+*.bin
+
 # IDEs & OS
 .vs/
 .vscode/

@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 
@@ -729,8 +732,216 @@ def generate_synthetic_states(
     return states, bucket_arr
 
 
+def _rrrocket_rotation_to_wxyz(rotation: Any) -> tuple[float, float, float, float]:
+    """Convert an rrrocket quaternion {x,y,z,w} (or yaw/pitch/roll dict) to GLR1 (w,x,y,z)."""
+    if not isinstance(rotation, dict):
+        return (1.0, 0.0, 0.0, 0.0)
+    if any(rotation.get(k) is not None for k in ("w", "x", "y", "z")):
+        w = float(rotation.get("w") if rotation.get("w") is not None else 1.0)
+        x = float(rotation.get("x") or 0.0)
+        y = float(rotation.get("y") or 0.0)
+        z = float(rotation.get("z") or 0.0)
+    else:
+        yaw = float(rotation.get("yaw") or 0.0)
+        pitch = float(rotation.get("pitch") or 0.0)
+        roll = float(rotation.get("roll") or 0.0)
+        q = euler_ypr_to_quat(yaw, pitch, roll)
+        return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+    norm = float(np.sqrt(w * w + x * x + y * y + z * z))
+    if not np.isfinite(norm) or norm <= 1e-6:
+        return (1.0, 0.0, 0.0, 0.0)
+    return (w / norm, x / norm, y / norm, z / norm)
+
+
+def rrrocket_extract_states(doc: dict[str, Any], cars_per_env: int) -> np.ndarray:
+    """Decode rrrocket JSON (``rrrocket -n replay.replay``) into GLR1 state rows.
+
+    Each row is ``ball(pos3, vel3, ang_vel3)`` + per car ``(pos3, vel3, quat wxyz,
+    ang_vel3, boost)``. Car slots are ordered by team (blue/team 0 first, then
+    orange/team 1); the most recently spawned actors for each team are active.
+    """
+    if cars_per_env < 1:
+        raise ValueError(f"cars_per_env must be >= 1, got {cars_per_env}")
+    expected_cols = floats_per_state_for_cars(cars_per_env)
+    network = doc.get("network_frames") or {}
+    frames = network.get("frames") or []
+    objects = doc.get("objects") or []
+    if not frames:
+        raise ValueError("rrrocket JSON has no network_frames.frames")
+    game_type = str(doc.get("game_type") or "")
+    if game_type and "Soccar" not in game_type:
+        raise ValueError(f"Unsupported replay game_type {game_type!r}; expected a Soccar replay")
+
+    def object_name(actor: dict[str, Any]) -> str:
+        oid = actor.get("object_id")
+        if isinstance(oid, int) and 0 <= oid < len(objects):
+            return str(objects[oid])
+        return ""
+
+    num_teams = 2 if cars_per_env > 1 else 1
+    cars_per_team = max(1, cars_per_env // num_teams)
+
+    def empty_rb() -> dict[str, Any]:
+        return {
+            "pos": [0.0, 0.0, 0.0],
+            "vel": [0.0, 0.0, 0.0],
+            "ang": [0.0, 0.0, 0.0],
+            "rot": [1.0, 0.0, 0.0, 0.0],
+        }
+
+    rb_by_actor: dict[int, dict[str, Any]] = {}
+    team_by_actor: dict[int, int] = {}
+    boost_by_actor: dict[int, float] = {}
+    car_ids: set[int] = set()
+    car_spawn_seq: dict[int, int] = {}
+    active_ball: int | None = None
+    spawn_seq = 0
+
+    def apply_vec(dst: list[float], src: Any) -> None:
+        if not isinstance(src, dict):
+            return
+        for i, key in enumerate(("x", "y", "z")):
+            val = src.get(key)
+            if val is not None:
+                try:
+                    dst[i] = float(val)
+                except (TypeError, ValueError):
+                    pass
+
+    def apply_rigid_body(actor_id: int, body: Any) -> None:
+        if not isinstance(body, dict):
+            return
+        cur = rb_by_actor.setdefault(actor_id, empty_rb())
+        apply_vec(cur["pos"], body.get("location"))
+        apply_vec(cur["vel"], body.get("linear_velocity"))
+        apply_vec(cur["ang"], body.get("angular_velocity"))
+        if body.get("rotation") is not None:
+            cur["rot"] = list(_rrrocket_rotation_to_wxyz(body.get("rotation")))
+
+    def apply_initial_trajectory(actor_id: int, initial: Any) -> None:
+        if not isinstance(initial, dict):
+            return
+        cur = rb_by_actor.setdefault(actor_id, empty_rb())
+        apply_vec(cur["pos"], initial.get("location"))
+        if initial.get("rotation") is not None:
+            cur["rot"] = list(_rrrocket_rotation_to_wxyz(initial.get("rotation")))
+
+    def apply_attribute(actor_id: int, attr: dict[str, Any]) -> None:
+        body = attr.get("RigidBody")
+        if body is None:
+            body = attr.get("TAGame.RBActor_TA:ReplicatedRBState")
+        if body is not None:
+            apply_rigid_body(actor_id, body)
+        tp = attr.get("TeamPaint")
+        if isinstance(tp, dict) and tp.get("team") is not None:
+            try:
+                team_by_actor[actor_id] = int(tp["team"])
+            except (TypeError, ValueError):
+                pass
+        byte_val = attr.get("Byte")
+        if actor_id in car_ids and byte_val is not None:
+            try:
+                boost_by_actor[actor_id] = float(np.clip(float(byte_val) * (100.0 / 255.0), 0.0, 100.0))
+            except (TypeError, ValueError):
+                pass
+
+    rows: list[list[float]] = []
+    for frame in frames:
+        for actor in frame.get("new_actors") or []:
+            aid = actor.get("actor_id")
+            if not isinstance(aid, int):
+                continue
+            obj = object_name(actor)
+            if "Ball_Default" in obj:
+                active_ball = aid
+                spawn_seq += 1
+                apply_initial_trajectory(aid, actor.get("initial_trajectory"))
+            elif "Car_Default" in obj:
+                if aid not in car_ids:
+                    spawn_seq += 1
+                    car_spawn_seq[aid] = spawn_seq
+                car_ids.add(aid)
+                boost_by_actor.setdefault(aid, 33.0)
+                apply_initial_trajectory(aid, actor.get("initial_trajectory"))
+            attr = actor.get("attribute")
+            if isinstance(attr, dict):
+                apply_attribute(aid, attr)
+
+        for actor in frame.get("updated_actors") or []:
+            aid = actor.get("actor_id")
+            attr = actor.get("attribute")
+            if isinstance(aid, int) and isinstance(attr, dict):
+                apply_attribute(aid, attr)
+
+        if active_ball is None or active_ball not in rb_by_actor:
+            continue
+        selected_cars: list[int] = []
+        for team in range(num_teams):
+            candidates = [
+                aid
+                for aid in car_ids
+                if team_by_actor.get(aid) == team and aid in rb_by_actor
+            ]
+            candidates.sort(key=lambda aid: car_spawn_seq.get(aid, 0), reverse=True)
+            picked = candidates[:cars_per_team]
+            if len(picked) < cars_per_team:
+                selected_cars = []
+                break
+            picked.sort(key=lambda aid: car_spawn_seq.get(aid, 0))
+            selected_cars.extend(picked)
+        if not selected_cars:
+            continue
+
+        ball = rb_by_actor[active_ball]
+        row = [*ball["pos"], *ball["vel"], *ball["ang"]]
+        for aid in selected_cars:
+            car = rb_by_actor[aid]
+            row.extend(car["pos"])
+            row.extend(car["vel"])
+            row.extend(car["rot"])
+            row.extend(car["ang"])
+            row.append(boost_by_actor.get(aid, 33.0))
+        if len(row) == expected_cols:
+            rows.append(row)
+
+    if not rows:
+        raise ValueError("rrrocket JSON produced no usable Soccar states")
+    return np.asarray(rows, dtype=np.float32).reshape(len(rows), expected_cols)
+
+
+def _load_replay_with_rrrocket(path: Path, cars_per_env: int, rrrocket_exe: str) -> np.ndarray:
+    """Run the rrrocket CLI (``-n`` network parse) and extract GLR1 states."""
+    try:
+        proc = subprocess.run(
+            [rrrocket_exe, "-n", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=600,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"{path}: failed to run rrrocket ({rrrocket_exe}): {exc}") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"{path}: rrrocket exited with {proc.returncode}: {err[:500]}")
+    raw = proc.stdout
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{path}: rrrocket produced invalid JSON: {exc}") from exc
+    return rrrocket_extract_states(doc, cars_per_env)
+
+
 def _load_replay_file(path: Path, cars_per_env: int) -> np.ndarray:
     """Lazy-import optional .replay parsers with helpful guidance if unavailable."""
+    rrrocket_exe = os.environ.get("RRROCKET") or shutil.which("rrrocket")
+    if rrrocket_exe and Path(rrrocket_exe).is_file():
+        return _load_replay_with_rrrocket(path, cars_per_env, rrrocket_exe)
+
     try:
         import carball  # type: ignore
     except ImportError:
@@ -796,8 +1007,9 @@ def _load_replay_file(path: Path, cars_per_env: int) -> np.ndarray:
 
     raise RuntimeError(
         f"Cannot parse {path}: no .replay parser is installed.\n"
-        "Install `carball` (`pip install carball`) or convert replays externally using "
-        "`boxcars`/`rrrocket` into `.npy` (shape (M, 9 + 14*C)) or `.npz` (`ball` + `cars`)."
+        "Install `rrrocket` (https://github.com/nickbabcock/rrrocket/releases) and put it on PATH "
+        "or set RRROCKET=/path/to/rrrocket; alternatively install `carball` or convert replays "
+        "externally into `.npy` (shape (M, 9 + 14*C)) or `.npz` (`ball` + `cars`)."
     )
 
 

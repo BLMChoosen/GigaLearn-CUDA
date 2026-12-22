@@ -299,6 +299,120 @@ def test_prepare_replays_npz_ball_cars_conversion_and_nan_rejection(tmp_path: Pa
     assert hdr["bucket_counts"] == [1, 1, 1, 1, 1]
 
 
+def test_prepare_replays_rrrocket_extract_states_teams_quat_and_boost() -> None:
+    objects = ["Core.Object", "Archetypes.Ball.Ball_Default", "Archetypes.Car.Car_Default"]
+    doc = {
+        "game_type": "TAGame.Replay_Soccar_TA",
+        "objects": objects,
+        "network_frames": {
+            "frames": [
+                {
+                    "time": 4.0,
+                    "new_actors": [
+                        {
+                            "actor_id": 0,
+                            "object_id": 1,
+                            "initial_trajectory": {
+                                "location": {"x": 0.0, "y": 0.0, "z": 93.0},
+                                "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                            },
+                        },
+                        {
+                            "actor_id": 1,
+                            "object_id": 2,
+                            "initial_trajectory": {
+                                "location": {"x": -256.0, "y": -3840.0, "z": 17.0}
+                            },
+                        },
+                        {
+                            "actor_id": 2,
+                            "object_id": 2,
+                            "initial_trajectory": {
+                                "location": {"x": 256.0, "y": 3840.0, "z": 17.0}
+                            },
+                        },
+                    ],
+                    "updated_actors": [
+                        {
+                            "actor_id": 0,
+                            "attribute": {
+                                "RigidBody": {
+                                    "location": {"x": 10.0, "y": 20.0, "z": 100.0},
+                                    "linear_velocity": {"x": 1.0, "y": 2.0, "z": 3.0},
+                                    "angular_velocity": {"x": 0.1, "y": 0.2, "z": 0.3},
+                                }
+                            },
+                        },
+                        {
+                            "actor_id": 1,
+                            "attribute": {
+                                "TeamPaint": {"team": 1},
+                                "RigidBody": {
+                                    "location": {"x": -256.0, "y": -3840.0, "z": 17.0},
+                                    "linear_velocity": {"x": 0.0, "y": 0.0, "z": 0.0},
+                                    "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                                },
+                                "Byte": 255,
+                            },
+                        },
+                        {
+                            "actor_id": 2,
+                            "attribute": {
+                                "TeamPaint": {"team": 0},
+                                "RigidBody": {
+                                    "location": {"x": 256.0, "y": 3840.0, "z": 17.0},
+                                    "linear_velocity": {"x": 0.0, "y": 0.0, "z": 0.0},
+                                    "rotation": {
+                                        "x": 0.0,
+                                        "y": 0.0,
+                                        "z": 0.7071068,
+                                        "w": 0.7071068,
+                                    },
+                                },
+                                "Byte": 128,
+                            },
+                        },
+                    ],
+                },
+                {
+                    "time": 4.033,
+                    "updated_actors": [
+                        {
+                            "actor_id": 0,
+                            "attribute": {
+                                "RigidBody": {"location": {"x": 11.0, "y": 21.0, "z": 101.0}}
+                            },
+                        },
+                        {"actor_id": 1, "attribute": {"Byte": 0}},
+                    ],
+                },
+            ]
+        },
+    }
+
+    states = prepare_replays.rrrocket_extract_states(doc, 2)
+    assert states.shape == (2, BALL_FLOATS + 2 * CAR_FLOATS)
+    assert np.allclose(states[0, 0:3], [10.0, 20.0, 100.0])
+    assert np.allclose(states[0, 3:6], [1.0, 2.0, 3.0])
+    assert np.allclose(states[0, 6:9], [0.1, 0.2, 0.3])
+
+    car0 = BALL_FLOATS
+    car1 = BALL_FLOATS + CAR_FLOATS
+    # Car slots are team-ordered: slot 0 = team 0 (actor 2), slot 1 = team 1 (actor 1).
+    assert np.allclose(states[0, car0 : car0 + 3], [256.0, 3840.0, 17.0])
+    assert np.allclose(states[0, car0 + 6 : car0 + 10], [0.7071068, 0.0, 0.0, 0.7071068], atol=1e-5)
+    assert states[0, car0 + 13] == pytest.approx(128.0 * 100.0 / 255.0, abs=1e-3)
+    assert np.allclose(states[0, car1 : car1 + 3], [-256.0, -3840.0, 17.0])
+    assert np.allclose(states[0, car1 + 6 : car1 + 10], [1.0, 0.0, 0.0, 0.0])
+    assert states[0, car1 + 13] == pytest.approx(100.0)
+
+    # Frame 1 carries forward untouched RB fields and updates boost/location.
+    assert np.allclose(states[1, 0:3], [11.0, 21.0, 101.0])
+    assert np.allclose(states[1, 3:9], [1.0, 2.0, 3.0, 0.1, 0.2, 0.3])
+    assert states[1, car1 + 13] == pytest.approx(0.0)
+    assert np.allclose(states[1, car0 + 6 : car0 + 10], [0.7071068, 0.0, 0.0, 0.7071068], atol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # tools/supervisor.py tests
 # ---------------------------------------------------------------------------
