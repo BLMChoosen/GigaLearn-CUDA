@@ -4,10 +4,12 @@
 #include "gigalearn_cuda/gae.hpp"
 #include "gigalearn_cuda/learner.hpp"
 #include "gigalearn_cuda/models.hpp"
+#include "gigalearn_cuda/policy_version_manager.hpp"
 #include "gigalearn_cuda/ppo_learner.hpp"
 #include "gigalearn_cuda/torch_env_view.hpp"
 #include "gigalearn_cuda/welford_stat.hpp"
 
+#include <ATen/autocast_mode.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -19,7 +21,10 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -925,6 +930,469 @@ void test_learner_smoke_and_save_resume() {
     GIGALEARN_CUDA_CHECK(cudaDeviceSynchronize());
 }
 
+// =============================================================================
+// Test 7: Learner Monolithic CUDA Graph Smoke (Unnormalized, Normalized, Self-Play)
+// =============================================================================
+void test_learner_cuda_graph_smoke() {
+    TORCH_TEST_CHECK(torch::cuda::is_available());
+
+    auto make_graph_config = [](bool normalize_obs, bool self_play) {
+        LearnerConfig cfg{};
+        cfg.mode = "1v1";
+        cfg.env_config.num_envs = 64;
+        cfg.env_config.cars_per_env = 2;
+        cfg.env_config.default_tick_skip = 8;
+        cfg.env_config.seed = 314159ULL;
+        cfg.env_config.terminal_config.use_goal_score = true;
+        cfg.env_config.terminal_config.use_timeout = true;
+        cfg.env_config.terminal_config.timeout_seconds = 300.0f;
+        cfg.env_config.reward_config.goal.weight = 10.0f;
+        cfg.env_config.reward_config.touch.weight = 1.0f;
+        cfg.env_config.reward_config.velocity_ball_to_goal.weight = 0.5f;
+        cfg.ppo.rollout_steps = 16;
+        cfg.ppo.minibatch_size = 512;
+        cfg.ppo.epochs = 2;
+        cfg.ppo.policy_lr = 3e-4;
+        cfg.ppo.critic_lr = 3e-4;
+        cfg.ppo.policy.layer_sizes = {64, 64};
+        cfg.ppo.critic.layer_sizes = {64, 64};
+        cfg.normalize_obs = normalize_obs;
+        cfg.normalize_rewards = true;
+        cfg.ppo.reward_clip_range = 10.0f;
+        cfg.use_cuda_graph = true;
+        cfg.total_steps = 4096;
+        cfg.log_interval_updates = 1;
+        if (self_play) {
+            cfg.policy_versions.train_against_old = true;
+            cfg.policy_versions.train_against_old_chance = 1.0f;
+            cfg.policy_versions.updates_per_version = 1;
+            cfg.policy_versions.max_old_versions = 4;
+        }
+        return cfg;
+    };
+
+    auto assert_summary_finite = [](const TrainSummary& s) {
+        TORCH_TEST_CHECK(std::isfinite(s.mean_reward));
+        TORCH_TEST_CHECK(std::isfinite(s.policy_loss));
+        TORCH_TEST_CHECK(std::isfinite(s.value_loss));
+        TORCH_TEST_CHECK(std::isfinite(s.entropy));
+        TORCH_TEST_CHECK(std::isfinite(s.approx_kl));
+        TORCH_TEST_CHECK(std::isfinite(s.clip_fraction));
+        TORCH_TEST_CHECK(s.sps_env > 0.0);
+        TORCH_TEST_CHECK(s.sps_train > 0.0);
+    };
+
+    // 7a. Monolithic CUDA Graph without obs normalization.
+    {
+        LearnerConfig cfg = make_graph_config(/*normalize_obs=*/false, /*self_play=*/false);
+        Learner learner(cfg);
+        const TrainSummary summary = learner.run();
+        TORCH_TEST_CHECK(summary.updates == 2);
+        TORCH_TEST_CHECK(summary.global_steps == 4096);
+        TORCH_TEST_CHECK(summary.env_steps == 2048);
+        assert_summary_finite(summary);
+    }
+
+    // 7b. Monolithic CUDA Graph with normalize_obs = true -> device Welford count synced.
+    {
+        TempDirGuard tmp("gigalearn_graph_norm_ckpt");
+        LearnerConfig cfg = make_graph_config(/*normalize_obs=*/true, /*self_play=*/false);
+        cfg.save_path = tmp.path();
+
+        Learner learner(cfg);
+        const TrainSummary summary = learner.run();
+        TORCH_TEST_CHECK(summary.updates == 2);
+        TORCH_TEST_CHECK(summary.global_steps == 4096);
+        TORCH_TEST_CHECK(summary.env_steps == 2048);
+        assert_summary_finite(summary);
+
+        const std::filesystem::path obs_stat_path = tmp.path() / "OBS_STAT.json";
+        TORCH_TEST_CHECK(std::filesystem::exists(obs_stat_path));
+        std::ifstream ifs(obs_stat_path, std::ios::binary);
+        TORCH_TEST_CHECK(ifs.good());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string obs_json = oss.str();
+        TORCH_TEST_CHECK_MSG(
+            obs_json.find("\"count\": 4096") != std::string::npos,
+            "Expected OBS_STAT.json count == 4096 after graphed run, got: " << obs_json);
+
+        // Also validate BatchedWelfordStat::update_devcount_async + count_sync directly.
+        BatchedWelfordStat stat(static_cast<int64_t>(learner.env_set().obs_dim()),
+                                torch::Device(torch::kCUDA, 0));
+        const torch::Tensor batch = torch::ones(
+            {32, static_cast<int64_t>(learner.env_set().obs_dim())},
+            torch::TensorOptions().dtype(torch::kFloat32).device(torch::Device(torch::kCUDA, 0)));
+        stat.update_devcount_async(batch, learner.env_set().stream());
+        TORCH_TEST_CHECK(stat.count_sync(learner.env_set().stream()) == 32);
+    }
+
+    // 7c. Monolithic CUDA Graph + Self-Play (self_play_graph captured and replayed).
+    {
+        LearnerConfig cfg = make_graph_config(/*normalize_obs=*/true, /*self_play=*/true);
+        Learner learner(cfg);
+        const TrainSummary summary = learner.run();
+        // Update 1 (full batch): 2048 steps + snapshot added.
+        // Update 2 & 3 (self_play_graph, active_B=64 -> 1024 steps each): 3072 -> 4096 steps.
+        TORCH_TEST_CHECK_MSG(
+            summary.updates >= 3,
+            "Expected >= 3 updates so self_play_graph executes, got " << summary.updates);
+        TORCH_TEST_CHECK(summary.global_steps >= 4096);
+        assert_summary_finite(summary);
+        TORCH_TEST_CHECK(learner.policy_version_manager() != nullptr);
+        TORCH_TEST_CHECK(!learner.policy_version_manager()->empty());
+    }
+
+    GIGALEARN_CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+// =============================================================================
+// Test 8: Mixed Precision (CudaAutocastGuard, CudaGradScaler, BF16 & FP16 Learner)
+// =============================================================================
+void test_amp_bf16_and_fp16_smoke() {
+    TORCH_TEST_CHECK(torch::cuda::is_available());
+    const torch::Device cuda_dev(torch::kCUDA, 0);
+
+    // 8a. CudaAutocastGuard nesting and cache_enabled preservation.
+    {
+        const bool initial_enabled = at::autocast::is_autocast_enabled(at::kCUDA);
+        const auto initial_dtype = at::autocast::get_autocast_dtype(at::kCUDA);
+        const bool initial_cache = at::autocast::is_autocast_cache_enabled();
+        TORCH_TEST_CHECK(!initial_enabled);
+
+        {
+            CudaAutocastGuard none_guard(AmpMode::None);
+            TORCH_TEST_CHECK(!none_guard.active());
+            TORCH_TEST_CHECK(!at::autocast::is_autocast_enabled(at::kCUDA));
+        }
+
+        {
+            CudaAutocastGuard bf16_guard(AmpMode::Bf16, /*cache_enabled=*/true);
+            TORCH_TEST_CHECK(bf16_guard.active());
+            TORCH_TEST_CHECK(at::autocast::is_autocast_enabled(at::kCUDA));
+            TORCH_TEST_CHECK(at::autocast::get_autocast_dtype(at::kCUDA) == at::kBFloat16);
+            TORCH_TEST_CHECK(at::autocast::is_autocast_cache_enabled() == initial_cache);
+
+            {
+                CudaAutocastGuard fp16_nocache_guard(AmpMode::Fp16, /*cache_enabled=*/false);
+                TORCH_TEST_CHECK(fp16_nocache_guard.active());
+                TORCH_TEST_CHECK(at::autocast::is_autocast_enabled(at::kCUDA));
+                TORCH_TEST_CHECK(at::autocast::get_autocast_dtype(at::kCUDA) == at::kHalf);
+                TORCH_TEST_CHECK(!at::autocast::is_autocast_cache_enabled());
+            }
+
+            TORCH_TEST_CHECK(at::autocast::is_autocast_enabled(at::kCUDA));
+            TORCH_TEST_CHECK(at::autocast::get_autocast_dtype(at::kCUDA) == at::kBFloat16);
+            TORCH_TEST_CHECK(at::autocast::is_autocast_cache_enabled() == initial_cache);
+        }
+
+        TORCH_TEST_CHECK(at::autocast::is_autocast_enabled(at::kCUDA) == initial_enabled);
+        TORCH_TEST_CHECK(at::autocast::get_autocast_dtype(at::kCUDA) == initial_dtype);
+        TORCH_TEST_CHECK(at::autocast::is_autocast_cache_enabled() == initial_cache);
+    }
+
+    // 8b. CudaGradScaler finite step vs synthetic Inf grad backoff.
+    {
+        CudaGradScaler scaler(
+            cuda_dev,
+            /*init_scale=*/1024.0f,
+            /*growth_factor=*/2.0,
+            /*backoff_factor=*/0.5,
+            /*growth_interval=*/2000,
+            /*enabled=*/true);
+        TORCH_TEST_CHECK_NEAR(scaler.current_scale(), 1024.0f, 1e-6);
+
+        torch::Tensor p = torch::full(
+            {4},
+            3.0f,
+            torch::TensorOptions().dtype(torch::kFloat32).device(cuda_dev).requires_grad(true));
+
+        // Valid finite step: unscale_and_check passes, scale remains intact (1024).
+        const torch::Tensor loss = scaler.scale_loss((p * p).sum());
+        loss.backward();
+        TORCH_TEST_CHECK(scaler.unscale_and_check({p}));
+        const torch::Tensor expected_grad = torch::full(
+            {4},
+            6.0f,
+            torch::TensorOptions().dtype(torch::kFloat32).device(cuda_dev));
+        TORCH_TEST_CHECK(max_abs_diff(p.grad(), expected_grad) < 1e-4f);
+        scaler.update();
+        TORCH_TEST_CHECK_NEAR(scaler.current_scale(), 1024.0f, 1e-6);
+
+        // Synthetic Inf grad: unscale_and_check returns false and update() halves scale.
+        {
+            torch::NoGradGuard no_grad;
+            p.grad().fill_(std::numeric_limits<float>::infinity());
+        }
+        TORCH_TEST_CHECK(!scaler.unscale_and_check({p}));
+        scaler.update();
+        TORCH_TEST_CHECK_NEAR(scaler.current_scale(), 512.0f, 1e-6);
+
+        // Subsequent finite step keeps halved scale intact.
+        p.grad().zero_();
+        const torch::Tensor loss2 = scaler.scale_loss((p * p).sum());
+        loss2.backward();
+        TORCH_TEST_CHECK(scaler.unscale_and_check({p}));
+        scaler.update();
+        TORCH_TEST_CHECK_NEAR(scaler.current_scale(), 512.0f, 1e-6);
+    }
+
+    // 8c. Learner smoke with AmpMode::Bf16 and AmpMode::Fp16 (+ CUDA Graph + normalize_obs).
+    for (AmpMode mode : {AmpMode::Bf16, AmpMode::Fp16}) {
+        LearnerConfig cfg{};
+        cfg.mode = "1v1";
+        cfg.env_config.num_envs = 64;
+        cfg.env_config.cars_per_env = 2;
+        cfg.env_config.default_tick_skip = 8;
+        cfg.env_config.seed = 2026ULL + static_cast<uint64_t>(mode);
+        cfg.env_config.terminal_config.use_goal_score = true;
+        cfg.env_config.terminal_config.use_timeout = true;
+        cfg.env_config.terminal_config.timeout_seconds = 300.0f;
+        cfg.env_config.reward_config.goal.weight = 10.0f;
+        cfg.env_config.reward_config.touch.weight = 1.0f;
+        cfg.ppo.rollout_steps = 16;
+        cfg.ppo.minibatch_size = 512;
+        cfg.ppo.epochs = 2;
+        cfg.ppo.policy_lr = 3e-4;
+        cfg.ppo.critic_lr = 3e-4;
+        cfg.ppo.policy.layer_sizes = {64, 64};
+        cfg.ppo.critic.layer_sizes = {64, 64};
+        cfg.ppo.amp_mode = mode;
+        cfg.normalize_obs = true;
+        cfg.normalize_rewards = true;
+        cfg.ppo.reward_clip_range = 10.0f;
+        cfg.use_cuda_graph = true;
+        cfg.total_steps = 4096;
+        cfg.log_interval_updates = 1;
+
+        Learner learner(cfg);
+        const TrainSummary summary = learner.run();
+        TORCH_TEST_CHECK(summary.updates == 2);
+        TORCH_TEST_CHECK(summary.global_steps == 4096);
+        TORCH_TEST_CHECK(std::isfinite(summary.mean_reward));
+        TORCH_TEST_CHECK(std::isfinite(summary.policy_loss));
+        TORCH_TEST_CHECK(std::isfinite(summary.value_loss));
+        TORCH_TEST_CHECK(std::isfinite(summary.entropy));
+        TORCH_TEST_CHECK(std::isfinite(summary.approx_kl));
+        TORCH_TEST_CHECK(std::isfinite(summary.clip_fraction));
+        TORCH_TEST_CHECK(std::isfinite(summary.amp_scale) && summary.amp_scale > 0.0f);
+        if (mode == AmpMode::Bf16) {
+            TORCH_TEST_CHECK(summary.amp_overflow_skips == 0);
+        }
+    }
+
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    GIGALEARN_CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+// =============================================================================
+// Test 9: PolicyVersionManager Round-Trip, Weight Copy, and ELO Skill Matches
+// =============================================================================
+void test_policy_version_manager_and_elo() {
+    TORCH_TEST_CHECK(torch::cuda::is_available());
+    const torch::Device cuda_dev(torch::kCUDA, 0);
+    TempDirGuard tmp("gigalearn_pvm_elo");
+
+    // 9a. PolicyVersionManager unit/integration checks: add, prune, save/load, copy, skill matches.
+    {
+        constexpr int64_t kNumActions = 90;
+
+        PartialModelConfig shared_cfg{};
+        shared_cfg.layer_sizes = {32};
+        shared_cfg.add_output_layer = false;
+
+        PartialModelConfig head_cfg{};
+        head_cfg.layer_sizes = {32};
+        head_cfg.add_output_layer = true;
+
+        GpuEnvSetConfig env_cfg{};
+        env_cfg.num_envs = 8;
+        env_cfg.cars_per_env = 2;
+        env_cfg.default_tick_skip = 8;
+        env_cfg.seed = 777ULL;
+
+        const int64_t real_obs_dim = static_cast<int64_t>(
+            compute_obs_dim(env_cfg.cars_per_env, env_cfg.obs_config));
+        ModelSet real_m1;
+        ModelSet real_m2;
+        ModelSet real_m3;
+        PPOLearner::make_models(true, real_obs_dim, kNumActions, shared_cfg, head_cfg, head_cfg, cuda_dev, real_m1);
+        PPOLearner::make_models(true, real_obs_dim, kNumActions, shared_cfg, head_cfg, head_cfg, cuda_dev, real_m2);
+        PPOLearner::make_models(true, real_obs_dim, kNumActions, shared_cfg, head_cfg, head_cfg, cuda_dev, real_m3);
+        {
+            torch::NoGradGuard no_grad;
+            for (auto& p : real_m2.all_parameters()) {
+                p.add_(0.25f);
+            }
+            for (auto& p : real_m3.all_parameters()) {
+                p.add_(0.50f);
+            }
+        }
+
+        const std::filesystem::path versions_dir = tmp.path() / "versions";
+        PolicyVersionConfig pvm_cfg{};
+        pvm_cfg.save_versions = true;
+        pvm_cfg.max_old_versions = 2;
+        pvm_cfg.versions_dir = versions_dir;
+        pvm_cfg.skill.enabled = true;
+        pvm_cfg.skill.num_envs = 8;
+        pvm_cfg.skill.eval_steps = 16;
+        pvm_cfg.skill.update_interval = 1;
+
+        {
+            PolicyVersionManager pvm(pvm_cfg, env_cfg, real_obs_dim, kNumActions, cuda_dev);
+            pvm.add_version(real_m1, /*global_steps=*/1000, /*update=*/1);
+            pvm.add_version(real_m2, /*global_steps=*/2000, /*update=*/2);
+            pvm.add_version(real_m3, /*global_steps=*/3000, /*update=*/3);
+
+            // max_old_versions = 2 -> oldest (1000) pruned.
+            TORCH_TEST_CHECK(pvm.num_versions() == 2);
+            TORCH_TEST_CHECK(pvm.versions()[0].global_steps == 2000);
+            TORCH_TEST_CHECK(pvm.versions()[1].global_steps == 3000);
+
+            pvm.save_versions();
+            TORCH_TEST_CHECK(!std::filesystem::exists(versions_dir / "1000"));
+            TORCH_TEST_CHECK(std::filesystem::exists(versions_dir / "2000" / "POLICY.pt"));
+            TORCH_TEST_CHECK(std::filesystem::exists(versions_dir / "2000" / "SHARED_HEAD.pt"));
+            TORCH_TEST_CHECK(std::filesystem::exists(versions_dir / "2000" / "STATS.json"));
+            TORCH_TEST_CHECK(std::filesystem::exists(versions_dir / "3000" / "POLICY.pt"));
+            TORCH_TEST_CHECK(std::filesystem::exists(versions_dir / "3000" / "SHARED_HEAD.pt"));
+            TORCH_TEST_CHECK(std::filesystem::exists(versions_dir / "3000" / "STATS.json"));
+
+            // copy_policy_weights must preserve target parameter data_ptr() addresses.
+            std::unique_ptr<ModelSet> dst =
+                PolicyVersionManager::clone_policy_models(real_m1, cuda_dev);
+            TORCH_TEST_CHECK(dst->get("critic") == nullptr);
+            std::vector<const void*> before_ptrs;
+            for (const auto& p : dst->all_parameters()) {
+                before_ptrs.push_back(p.data_ptr());
+            }
+            PolicyVersionManager::copy_policy_weights(real_m3, *dst);
+            const auto after_params = dst->all_parameters();
+            TORCH_TEST_CHECK(after_params.size() == before_ptrs.size());
+            for (size_t i = 0; i < after_params.size(); ++i) {
+                TORCH_TEST_CHECK(after_params[i].data_ptr() == before_ptrs[i]);
+            }
+
+            auto assert_policy_models_equal = [](const ModelSet& lhs, const ModelSet& rhs) {
+                for (const char* name : {"shared_head", "policy"}) {
+                    const Model* lm = lhs.get(name);
+                    const Model* rm = rhs.get(name);
+                    TORCH_TEST_CHECK(lm != nullptr && rm != nullptr);
+                    const auto lp = lm->parameters(/*recurse=*/true);
+                    const auto rp = rm->parameters(/*recurse=*/true);
+                    TORCH_TEST_CHECK(lp.size() == rp.size());
+                    for (size_t i = 0; i < lp.size(); ++i) {
+                        TORCH_TEST_CHECK(max_abs_diff(lp[i], rp[i]) == 0.0f);
+                    }
+                }
+            };
+            assert_policy_models_equal(*dst, real_m3);
+
+            // run_skill_matches with obs_stat != nullptr.
+            BatchedWelfordStat obs_stat(real_obs_dim, cuda_dev);
+            const torch::Tensor synth_obs = torch::randn(
+                {16, real_obs_dim},
+                torch::TensorOptions().dtype(torch::kFloat32).device(cuda_dev));
+            obs_stat.update_async(synth_obs);
+
+            const SkillMatchResult skill_res = pvm.run_skill_matches(real_m3, &obs_stat);
+            TORCH_TEST_CHECK(skill_res.ran);
+            TORCH_TEST_CHECK(std::isfinite(skill_res.elo_rating));
+            TORCH_TEST_CHECK(
+                skill_res.win_rate == -1.0f ||
+                (skill_res.win_rate >= 0.0f && skill_res.win_rate <= 1.0f));
+        }
+
+        // Round-trip load_versions into a fresh PolicyVersionManager.
+        {
+            PolicyVersionManager loaded_pvm(pvm_cfg, env_cfg, real_obs_dim, kNumActions, cuda_dev);
+            const std::size_t count = loaded_pvm.load_versions(real_m1, /*cur_global_steps=*/3000);
+            TORCH_TEST_CHECK(count == 2);
+            TORCH_TEST_CHECK(loaded_pvm.versions()[0].global_steps == 2000);
+            TORCH_TEST_CHECK(loaded_pvm.versions()[1].global_steps == 3000);
+
+            for (const char* name : {"shared_head", "policy"}) {
+                const Model* lm = loaded_pvm.versions()[0].models->get(name);
+                const Model* rm = real_m2.get(name);
+                TORCH_TEST_CHECK(lm != nullptr && rm != nullptr);
+                const auto lp = lm->parameters(/*recurse=*/true);
+                const auto rp = rm->parameters(/*recurse=*/true);
+                TORCH_TEST_CHECK(lp.size() == rp.size());
+                for (size_t i = 0; i < lp.size(); ++i) {
+                    TORCH_TEST_CHECK(max_abs_diff(lp[i], rp[i]) == 0.0f);
+                }
+            }
+        }
+    }
+
+    // 9b. End-to-end Learner with save_versions, train_against_old, and skill.enabled.
+    {
+        const std::filesystem::path ckpt_dir = tmp.path() / "learner_ckpt";
+        const std::filesystem::path versions_dir = tmp.path() / "learner_versions";
+
+        LearnerConfig cfg{};
+        cfg.mode = "1v1";
+        cfg.env_config.num_envs = 64;
+        cfg.env_config.cars_per_env = 2;
+        cfg.env_config.default_tick_skip = 8;
+        cfg.env_config.seed = 9001ULL;
+        cfg.env_config.terminal_config.use_goal_score = true;
+        cfg.env_config.terminal_config.use_timeout = true;
+        cfg.env_config.terminal_config.timeout_seconds = 300.0f;
+        cfg.env_config.reward_config.goal.weight = 10.0f;
+        cfg.env_config.reward_config.touch.weight = 1.0f;
+        cfg.ppo.rollout_steps = 16;
+        cfg.ppo.minibatch_size = 512;
+        cfg.ppo.epochs = 2;
+        cfg.ppo.policy_lr = 3e-4;
+        cfg.ppo.critic_lr = 3e-4;
+        cfg.ppo.policy.layer_sizes = {64, 64};
+        cfg.ppo.critic.layer_sizes = {64, 64};
+        cfg.normalize_obs = true;
+        cfg.normalize_rewards = true;
+        cfg.ppo.reward_clip_range = 10.0f;
+        cfg.total_steps = 4096;
+        cfg.save_path = ckpt_dir;
+        cfg.policy_versions.save_versions = true;
+        cfg.policy_versions.versions_dir = versions_dir;
+        cfg.policy_versions.updates_per_version = 1;
+        cfg.policy_versions.max_old_versions = 4;
+        cfg.policy_versions.train_against_old = true;
+        cfg.policy_versions.train_against_old_chance = 1.0f;
+        cfg.policy_versions.skill.enabled = true;
+        cfg.policy_versions.skill.num_envs = 8;
+        cfg.policy_versions.skill.eval_steps = 16;
+        cfg.policy_versions.skill.update_interval = 1;
+        cfg.log_interval_updates = 1;
+
+        Learner learner(cfg);
+        const TrainSummary summary = learner.run();
+
+        TORCH_TEST_CHECK(summary.has_elo);
+        TORCH_TEST_CHECK(std::isfinite(summary.elo_rating));
+        TORCH_TEST_CHECK(
+            summary.win_rate == -1.0f ||
+            (summary.win_rate >= 0.0f && summary.win_rate <= 1.0f));
+        TORCH_TEST_CHECK(std::filesystem::exists(ckpt_dir / "SKILL_RATINGS.json"));
+        TORCH_TEST_CHECK(std::filesystem::is_directory(versions_dir));
+
+        int snapshot_folders = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(versions_dir)) {
+            if (entry.is_directory() &&
+                std::filesystem::exists(entry.path() / "POLICY.pt") &&
+                std::filesystem::exists(entry.path() / "STATS.json"))
+            {
+                ++snapshot_folders;
+            }
+        }
+        TORCH_TEST_CHECK(snapshot_folders >= 1);
+    }
+
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    GIGALEARN_CUDA_CHECK(cudaDeviceSynchronize());
+}
+
 } // namespace
 
 int main() {
@@ -940,6 +1408,9 @@ int main() {
         {"model_set_checkpoint_round_trip", &test_model_set_checkpoint_round_trip},
         {"welford_gpu_vs_cpu_parity", &test_welford_gpu_vs_cpu_parity},
         {"learner_smoke_and_save_resume", &test_learner_smoke_and_save_resume},
+        {"learner_cuda_graph_smoke", &test_learner_cuda_graph_smoke},
+        {"amp_bf16_and_fp16_smoke", &test_amp_bf16_and_fp16_smoke},
+        {"policy_version_manager_and_elo", &test_policy_version_manager_and_elo},
     };
 
     try {
@@ -948,7 +1419,7 @@ int main() {
             tc.fn();
             std::cout << "[PASS] " << tc.name << '\n';
         }
-        std::cout << "All 6 torch integration tests passed.\n";
+        std::cout << "All " << std::size(tests) << " torch integration tests passed.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[FAIL] " << e.what() << '\n';

@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <sstream>
@@ -1319,6 +1320,321 @@ void test_reset_masked_isolation_and_stability() {
     }
 }
 
+// =============================================================================
+// Test 7: CUDA Graph step_and_reset Equivalence
+// =============================================================================
+template <typename T>
+void check_bit_identical(
+    const std::vector<T>& actual,
+    const std::vector<T>& expected,
+    const char* label,
+    uint32_t step)
+{
+    PARITY_CHECK_MSG(
+        actual.size() == expected.size(),
+        label << " size mismatch at step " << step
+              << ": actual=" << actual.size() << " expected=" << expected.size());
+    if (!actual.empty()) {
+        const int cmp = std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(T));
+        if (cmp != 0) {
+            for (std::size_t i = 0; i < actual.size(); ++i) {
+                if (std::memcmp(&actual[i], &expected[i], sizeof(T)) != 0) {
+                    std::ostringstream oss;
+                    oss << label << " bit-parity mismatch at step " << step
+                        << " index " << i;
+                    fail_with(oss.str(), __FILE__, __LINE__);
+                }
+            }
+        }
+    }
+}
+
+template <typename FieldT>
+bool field_bit_equal(const FieldT& a, const FieldT& b) {
+    return std::memcmp(&a, &b, sizeof(FieldT)) == 0;
+}
+
+void check_vec3_bit_identical(
+    const rocketsim_cuda::Vec3& a,
+    const rocketsim_cuda::Vec3& b,
+    const char* label,
+    uint32_t step,
+    std::size_t idx)
+{
+    PARITY_CHECK(std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z));
+    PARITY_CHECK_MSG(
+        field_bit_equal(a.x, b.x) && field_bit_equal(a.y, b.y) && field_bit_equal(a.z, b.z),
+        label << " bit-parity mismatch at step " << step << " index " << idx);
+}
+
+void check_quat_bit_identical(
+    const rocketsim_cuda::Quat& a,
+    const rocketsim_cuda::Quat& b,
+    const char* label,
+    uint32_t step,
+    std::size_t idx)
+{
+    PARITY_CHECK(std::isfinite(a.w) && std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z));
+    PARITY_CHECK_MSG(
+        field_bit_equal(a.w, b.w) && field_bit_equal(a.x, b.x) &&
+        field_bit_equal(a.y, b.y) && field_bit_equal(a.z, b.z),
+        label << " bit-parity mismatch at step " << step << " index " << idx);
+}
+
+void check_balls_bit_identical(
+    const std::vector<rocketsim_cuda::BallStatePOD>& actual,
+    const std::vector<rocketsim_cuda::BallStatePOD>& expected,
+    uint32_t step)
+{
+    PARITY_CHECK(actual.size() == expected.size());
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        check_vec3_bit_identical(actual[i].pos, expected[i].pos, "ball.pos", step, i);
+        check_vec3_bit_identical(actual[i].vel, expected[i].vel, "ball.vel", step, i);
+        check_quat_bit_identical(actual[i].quat, expected[i].quat, "ball.quat", step, i);
+        check_vec3_bit_identical(actual[i].ang_vel, expected[i].ang_vel, "ball.ang_vel", step, i);
+    }
+}
+
+void check_cars_bit_identical(
+    const std::vector<rocketsim_cuda::CarStatePOD>& actual,
+    const std::vector<rocketsim_cuda::CarStatePOD>& expected,
+    uint32_t step)
+{
+    PARITY_CHECK(actual.size() == expected.size());
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const auto& a = actual[i];
+        const auto& b = expected[i];
+        check_vec3_bit_identical(a.pos, b.pos, "car.pos", step, i);
+        check_vec3_bit_identical(a.vel, b.vel, "car.vel", step, i);
+        check_quat_bit_identical(a.quat, b.quat, "car.quat", step, i);
+        check_vec3_bit_identical(a.ang_vel, b.ang_vel, "car.ang_vel", step, i);
+        PARITY_CHECK(std::isfinite(a.boost) && field_bit_equal(a.boost, b.boost));
+        PARITY_CHECK(a.is_on_ground == b.is_on_ground);
+        PARITY_CHECK(a.has_jumped == b.has_jumped);
+        PARITY_CHECK(a.has_double_jumped == b.has_double_jumped);
+        PARITY_CHECK(a.has_flipped == b.has_flipped);
+        PARITY_CHECK(a.is_demoed == b.is_demoed);
+        PARITY_CHECK(a.is_supersonic == b.is_supersonic);
+        PARITY_CHECK(std::isfinite(a.demo_respawn_timer) && field_bit_equal(a.demo_respawn_timer, b.demo_respawn_timer));
+        PARITY_CHECK(a.ball_touched == b.ball_touched);
+        PARITY_CHECK(a.team == b.team);
+        PARITY_CHECK(a.hitbox_type == b.hitbox_type);
+        PARITY_CHECK(field_bit_equal(a.wheels_with_contact, b.wheels_with_contact));
+        PARITY_CHECK(field_bit_equal(a.suspension_lengths, b.suspension_lengths));
+        PARITY_CHECK(a.is_boosting == b.is_boosting);
+        PARITY_CHECK(field_bit_equal(a.boosting_time, b.boosting_time));
+        PARITY_CHECK(field_bit_equal(a.handbrake_val, b.handbrake_val));
+        PARITY_CHECK(a.is_jumping == b.is_jumping);
+        PARITY_CHECK(field_bit_equal(a.jump_time, b.jump_time));
+        PARITY_CHECK(field_bit_equal(a.air_time_since_jump, b.air_time_since_jump));
+        PARITY_CHECK(field_bit_equal(a.flip_time, b.flip_time));
+        PARITY_CHECK(a.is_flipping == b.is_flipping);
+        PARITY_CHECK(field_bit_equal(a.last_controls.throttle, b.last_controls.throttle));
+        PARITY_CHECK(field_bit_equal(a.last_controls.steer, b.last_controls.steer));
+        PARITY_CHECK(field_bit_equal(a.last_controls.pitch, b.last_controls.pitch));
+        PARITY_CHECK(field_bit_equal(a.last_controls.yaw, b.last_controls.yaw));
+        PARITY_CHECK(field_bit_equal(a.last_controls.roll, b.last_controls.roll));
+        PARITY_CHECK(a.last_controls.boost == b.last_controls.boost);
+        PARITY_CHECK(a.last_controls.jump == b.last_controls.jump);
+        PARITY_CHECK(a.last_controls.handbrake == b.last_controls.handbrake);
+        PARITY_CHECK(field_bit_equal(a.time_since_boosted, b.time_since_boosted));
+        PARITY_CHECK(field_bit_equal(a.air_time, b.air_time));
+        check_vec3_bit_identical(a.flip_rel_torque, b.flip_rel_torque, "car.flip_rel_torque", step, i);
+        PARITY_CHECK(a.is_auto_flipping == b.is_auto_flipping);
+        PARITY_CHECK(field_bit_equal(a.auto_flip_timer, b.auto_flip_timer));
+        PARITY_CHECK(field_bit_equal(a.auto_flip_torque_scale, b.auto_flip_torque_scale));
+        PARITY_CHECK(field_bit_equal(a.supersonic_time, b.supersonic_time));
+        PARITY_CHECK(a.world_contact_has_contact == b.world_contact_has_contact);
+        check_vec3_bit_identical(a.world_contact_normal, b.world_contact_normal, "car.world_contact_normal", step, i);
+        PARITY_CHECK(a.car_contact_other_car_id == b.car_contact_other_car_id);
+        PARITY_CHECK(field_bit_equal(a.car_contact_cooldown_timer, b.car_contact_cooldown_timer));
+        PARITY_CHECK(a.ball_hit_is_valid == b.ball_hit_is_valid);
+        check_vec3_bit_identical(a.ball_hit_rel_pos, b.ball_hit_rel_pos, "car.ball_hit_rel_pos", step, i);
+        check_vec3_bit_identical(a.ball_hit_extra_hit_force, b.ball_hit_extra_hit_force, "car.ball_hit_extra_hit_force", step, i);
+        PARITY_CHECK(a.ball_hit_tick_count == b.ball_hit_tick_count);
+    }
+}
+
+void verify_env_bit_parity(GpuEnvSet& graphed, GpuEnvSet& eager, uint32_t step, bool* out_any_reset = nullptr) {
+    const std::size_t obs_count = static_cast<std::size_t>(eager.total_cars()) * eager.obs_dim();
+    const std::size_t mask_count = static_cast<std::size_t>(eager.total_cars()) * eager.num_actions();
+
+    const auto g_obs = download_sync(graphed.obs(), obs_count, graphed.stream());
+    const auto e_obs = download_sync(eager.obs(), obs_count, eager.stream());
+    for (float v : g_obs) {
+        PARITY_CHECK(std::isfinite(v));
+    }
+    check_bit_identical(g_obs, e_obs, "obs", step);
+
+    const auto g_masks = download_sync(graphed.action_masks(), mask_count, graphed.stream());
+    const auto e_masks = download_sync(eager.action_masks(), mask_count, eager.stream());
+    check_bit_identical(g_masks, e_masks, "action_masks", step);
+
+    const auto g_parsed = download_sync(
+        graphed.parsed_actions(), static_cast<std::size_t>(eager.total_cars()) * 8U, graphed.stream());
+    const auto e_parsed = download_sync(
+        eager.parsed_actions(), static_cast<std::size_t>(eager.total_cars()) * 8U, eager.stream());
+    for (float v : g_parsed) {
+        PARITY_CHECK(std::isfinite(v));
+    }
+    check_bit_identical(g_parsed, e_parsed, "parsed_actions", step);
+
+    const auto g_rew = download_sync(graphed.rewards(), eager.total_cars(), graphed.stream());
+    const auto e_rew = download_sync(eager.rewards(), eager.total_cars(), eager.stream());
+    for (float v : g_rew) {
+        PARITY_CHECK(std::isfinite(v));
+    }
+    check_bit_identical(g_rew, e_rew, "rewards", step);
+
+    const auto g_term = download_sync(graphed.terminated(), eager.num_envs(), graphed.stream());
+    const auto e_term = download_sync(eager.terminated(), eager.num_envs(), eager.stream());
+    check_bit_identical(g_term, e_term, "terminated", step);
+
+    const auto g_trunc = download_sync(graphed.truncated(), eager.num_envs(), graphed.stream());
+    const auto e_trunc = download_sync(eager.truncated(), eager.num_envs(), eager.stream());
+    check_bit_identical(g_trunc, e_trunc, "truncated", step);
+
+    const auto g_rmask = download_sync(graphed.reset_mask(), eager.num_envs(), graphed.stream());
+    const auto e_rmask = download_sync(eager.reset_mask(), eager.num_envs(), eager.stream());
+    check_bit_identical(g_rmask, e_rmask, "reset_mask", step);
+
+    if (out_any_reset != nullptr) {
+        for (uint8_t m : g_rmask) {
+            if (m != 0U) {
+                *out_any_reset = true;
+                break;
+            }
+        }
+    }
+
+    const auto g_dt = download_sync(graphed.delta_touches(), eager.total_cars(), graphed.stream());
+    const auto e_dt = download_sync(eager.delta_touches(), eager.total_cars(), eager.stream());
+    check_bit_identical(g_dt, e_dt, "delta_touches", step);
+
+    const auto g_dg = download_sync(graphed.delta_goals(), eager.total_cars(), graphed.stream());
+    const auto e_dg = download_sync(eager.delta_goals(), eager.total_cars(), eager.stream());
+    check_bit_identical(g_dg, e_dg, "delta_goals", step);
+
+    std::vector<rocketsim_cuda::BallStatePOD> g_balls(eager.num_envs()), e_balls(eager.num_envs());
+    graphed.sim_context().CopyBallStateToHost(g_balls.data(), 0, eager.num_envs());
+    eager.sim_context().CopyBallStateToHost(e_balls.data(), 0, eager.num_envs());
+    check_balls_bit_identical(g_balls, e_balls, step);
+
+    std::vector<rocketsim_cuda::CarStatePOD> g_cars(eager.total_cars()), e_cars(eager.total_cars());
+    graphed.sim_context().CopyCarStateToHost(g_cars.data(), 0, eager.total_cars());
+    eager.sim_context().CopyCarStateToHost(e_cars.data(), 0, eager.total_cars());
+    check_cars_bit_identical(g_cars, e_cars, step);
+}
+
+void test_cuda_graph_step_and_reset_equivalence() {
+    // 7a. DefaultObs + RandomState + all rewards + cache-key re-capture (action pointer & tick_skip) + resets
+    {
+        GpuEnvSetConfig cfg{};
+        cfg.num_envs = 32;
+        cfg.cars_per_env = 4;
+        cfg.default_tick_skip = 8;
+        cfg.seed = 1337ULL;
+        cfg.obs_config.mode = ObsMode::DefaultObs;
+        cfg.state_setter_mode = StateSetterMode::RandomState;
+        cfg.random_state_config = RandomStateConfig{true, true, false};
+        cfg.terminal_config = TerminalConfig{true, false, true, 0.5f, true, 1.0f};
+        cfg.reward_config.goal = GoalRewardConfig{10.0f, -1.0f, {true, 0.5f, 1.0f}};
+        cfg.reward_config.touch = TouchRewardConfig{1.0f, {false, 0.0f, 1.0f}};
+        cfg.reward_config.event = EventRewardConfig{1.0f, 0.5f, 1.0f, 1.0f, 2.0f, 0.5f, {false, 0.0f, 1.0f}};
+        cfg.reward_config.velocity_ball_to_goal = VelocityBallToGoalRewardConfig{0.5f, false, {true, 0.5f, 1.0f}};
+        cfg.reward_config.velocity_player_to_ball = VelocityPlayerToBallRewardConfig{0.2f, {false, 0.0f, 1.0f}};
+        cfg.reward_config.align_ball_goal = AlignBallGoalRewardConfig{0.1f, 1.0f, 1.0f, {false, 0.0f, 1.0f}};
+        cfg.reward_config.save_boost = SaveBoostRewardConfig{0.1f, 0.5f, {false, 0.0f, 1.0f}};
+
+        GpuEnvSet eager_env(cfg);
+        GpuEnvSet graphed_env(cfg);
+
+        DeviceBuffer<int32_t> d_actions_eager(eager_env.total_cars());
+        DeviceBuffer<int32_t> d_actions_g1(graphed_env.total_cars());
+        DeviceBuffer<int32_t> d_actions_g2(graphed_env.total_cars());
+
+        verify_env_bit_parity(graphed_env, eager_env, 0);
+
+        bool any_reset = false;
+        for (uint32_t step = 1; step <= 24; ++step) {
+            const uint32_t tick_skip = (step >= 18U) ? 4U : 0U;
+            DeviceBuffer<int32_t>& d_actions_g = (step >= 12U) ? d_actions_g2 : d_actions_g1;
+
+            launch_fill_step_actions(d_actions_eager.data(), eager_env.total_cars(), step, eager_env.stream());
+            launch_fill_step_actions(d_actions_g.data(), graphed_env.total_cars(), step, graphed_env.stream());
+
+            eager_env.step_and_reset(d_actions_eager.data(), tick_skip);
+            graphed_env.step_and_reset_graphed(d_actions_g.data(), tick_skip);
+
+            verify_env_bit_parity(graphed_env, eager_env, step, &any_reset);
+        }
+        PARITY_CHECK(any_reset);
+
+        // Verify explicit invalidate + reset + move-construct / move-assign preserve parity
+        eager_env.reset();
+        graphed_env.invalidate_cuda_graph();
+        graphed_env.reset();
+        verify_env_bit_parity(graphed_env, eager_env, 25);
+
+        GpuEnvSet moved_env(std::move(graphed_env));
+        for (uint32_t step = 26; step <= 29; ++step) {
+            launch_fill_step_actions(d_actions_eager.data(), eager_env.total_cars(), step, eager_env.stream());
+            launch_fill_step_actions(d_actions_g2.data(), moved_env.total_cars(), step, moved_env.stream());
+
+            eager_env.step_and_reset(d_actions_eager.data());
+            moved_env.step_and_reset_graphed(d_actions_g2.data());
+            verify_env_bit_parity(moved_env, eager_env, step);
+        }
+
+        GpuEnvSet assigned_env(cfg);
+        launch_fill_step_actions(d_actions_g1.data(), assigned_env.total_cars(), 1, assigned_env.stream());
+        assigned_env.step_and_reset_graphed(d_actions_g1.data());
+        assigned_env = std::move(moved_env);
+        for (uint32_t step = 30; step <= 32; ++step) {
+            launch_fill_step_actions(d_actions_eager.data(), eager_env.total_cars(), step, eager_env.stream());
+            launch_fill_step_actions(d_actions_g2.data(), assigned_env.total_cars(), step, assigned_env.stream());
+
+            eager_env.step_and_reset(d_actions_eager.data());
+            assigned_env.step_and_reset_graphed(d_actions_g2.data());
+            verify_env_bit_parity(assigned_env, eager_env, step);
+        }
+    }
+
+    // 7b. DefaultObsPadded + shuffle_padded=true RNG advancement parity
+    {
+        GpuEnvSetConfig cfg{};
+        cfg.num_envs = 16;
+        cfg.cars_per_env = 2;
+        cfg.default_tick_skip = 8;
+        cfg.seed = 98765ULL;
+        cfg.obs_config.mode = ObsMode::DefaultObsPadded;
+        cfg.obs_config.max_players = 3;
+        cfg.obs_config.shuffle_padded = true;
+        cfg.state_setter_mode = StateSetterMode::RandomState;
+        cfg.random_state_config = RandomStateConfig{true, true, false};
+        cfg.terminal_config = TerminalConfig{true, false, false, 10.0f, true, 0.5f};
+
+        GpuEnvSet eager_env(cfg);
+        GpuEnvSet graphed_env(cfg);
+
+        DeviceBuffer<int32_t> d_actions_eager(eager_env.total_cars());
+        DeviceBuffer<int32_t> d_actions_graphed(graphed_env.total_cars());
+
+        verify_env_bit_parity(graphed_env, eager_env, 100);
+
+        bool any_reset = false;
+        for (uint32_t step = 101; step <= 116; ++step) {
+            launch_fill_step_actions(d_actions_eager.data(), eager_env.total_cars(), step, eager_env.stream());
+            launch_fill_step_actions(d_actions_graphed.data(), graphed_env.total_cars(), step, graphed_env.stream());
+
+            eager_env.step_and_reset(d_actions_eager.data());
+            graphed_env.step_and_reset_graphed(d_actions_graphed.data());
+            verify_env_bit_parity(graphed_env, eager_env, step, &any_reset);
+        }
+        PARITY_CHECK(any_reset);
+    }
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -1327,13 +1643,14 @@ struct TestCase {
 } // namespace
 
 int main() {
-    const std::array<TestCase, 6> tests{{
+    const std::array<TestCase, 7> tests{{
         {"Test 1: DefaultAction 90x8 & Masking", test_default_action_and_masks},
         {"Test 2: DefaultObs & DefaultObsPadded", test_default_obs_and_padded},
         {"Test 3: KickoffState, FuzzedKickoffState, RandomState", test_state_setters},
         {"Test 4: GoalScoreCondition, NoTouchCondition, TimeoutCondition", test_terminal_conditions},
         {"Test 5: CommonRewards & ZeroSumReward", test_rewards_and_zero_sum},
-        {"Test 6: reset_masked Isolation, Pointer Stability, No NaN/Inf", test_reset_masked_isolation_and_stability}
+        {"Test 6: reset_masked Isolation, Pointer Stability, No NaN/Inf", test_reset_masked_isolation_and_stability},
+        {"Test 7: CUDA Graph step_and_reset Equivalence", test_cuda_graph_step_and_reset_equivalence}
     }};
 
     uint32_t passed = 0;
