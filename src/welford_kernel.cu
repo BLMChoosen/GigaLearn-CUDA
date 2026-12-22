@@ -1,6 +1,8 @@
 #include "gigalearn_cuda/welford_kernel.cuh"
 #include "gigalearn_cuda/common.cuh"
 
+#include <cmath>
+#include <limits>
 #include <math.h>
 #include <stdexcept>
 
@@ -534,6 +536,189 @@ __global__ void k_interleave_team_actions(
     d_out_actions_i32[g] = static_cast<int32_t>(act);
 }
 
+template <int kBlockSize>
+__global__ void k_accumulate_step_telemetry(
+    uint32_t num_envs,
+    uint32_t cars_per_env,
+    uint32_t total_cars,
+    float aerial_min_z,
+    const uint8_t* __restrict__ d_is_goal,
+    const uint8_t* __restrict__ d_scoring_team,
+    const uint32_t* __restrict__ d_delta_touches,
+    const uint32_t* __restrict__ d_delta_shots,
+    const uint32_t* __restrict__ d_delta_demos,
+    const float* __restrict__ d_ball_vel_x,
+    const float* __restrict__ d_ball_vel_y,
+    const float* __restrict__ d_ball_vel_z,
+    const float* __restrict__ d_car_pos_z,
+    const uint8_t* __restrict__ d_car_is_on_ground,
+    const uint8_t* __restrict__ d_car_is_supersonic,
+    const float* __restrict__ d_car_boost,
+    StepTelemetryAccumulators acc)
+{
+    static_assert(kBlockSize % 32 == 0, "kBlockSize must be a multiple of warp size");
+    constexpr int kNumWarps = kBlockSize / 32;
+
+    __shared__ long long s_blue_goals[kNumWarps];
+    __shared__ long long s_orange_goals[kNumWarps];
+    __shared__ long long s_aerial_touches[kNumWarps];
+    __shared__ long long s_shots[kNumWarps];
+    __shared__ float     s_shot_speed_sum[kNumWarps];
+    __shared__ long long s_demos[kNumWarps];
+    __shared__ long long s_supersonic[kNumWarps];
+    __shared__ float     s_boost_sum[kNumWarps];
+
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+
+    long long local_blue_goals = 0;
+    long long local_orange_goals = 0;
+    long long local_aerial_touches = 0;
+    long long local_shots = 0;
+    float     local_shot_speed_sum = 0.0f;
+    long long local_demos = 0;
+    long long local_supersonic = 0;
+    float     local_boost_sum = 0.0f;
+
+    if (tid < num_envs && d_is_goal != nullptr && d_scoring_team != nullptr && d_is_goal[tid] != 0U) {
+        const uint8_t team = d_scoring_team[tid];
+        if (team == 0U) {
+            local_blue_goals = 1;
+        } else if (team == 1U) {
+            local_orange_goals = 1;
+        }
+    }
+
+    if (tid < total_cars) {
+        if (acc.d_aerial_touches != nullptr && d_delta_touches != nullptr && d_car_pos_z != nullptr) {
+            const uint32_t dt = d_delta_touches[tid];
+            if (dt > 0U &&
+                d_car_pos_z[tid] >= aerial_min_z &&
+                (d_car_is_on_ground == nullptr || d_car_is_on_ground[tid] == 0U))
+            {
+                local_aerial_touches = static_cast<long long>(dt);
+            }
+        }
+
+        if ((acc.d_shots != nullptr || acc.d_shot_speed_sum != nullptr) && d_delta_shots != nullptr) {
+            const uint32_t ds = d_delta_shots[tid];
+            if (ds > 0U) {
+                local_shots = static_cast<long long>(ds);
+                if (acc.d_shot_speed_sum != nullptr &&
+                    d_ball_vel_x != nullptr && d_ball_vel_y != nullptr && d_ball_vel_z != nullptr)
+                {
+                    const uint32_t e = tid / cars_per_env;
+                    const float vx = d_ball_vel_x[e];
+                    const float vy = d_ball_vel_y[e];
+                    const float vz = d_ball_vel_z[e];
+                    const float speed = sqrtf(vx * vx + vy * vy + vz * vz);
+                    local_shot_speed_sum = static_cast<float>(ds) * speed;
+                }
+            }
+        }
+
+        if (acc.d_demos != nullptr && d_delta_demos != nullptr) {
+            local_demos = static_cast<long long>(d_delta_demos[tid]);
+        }
+
+        if (acc.d_supersonic_count != nullptr && d_car_is_supersonic != nullptr &&
+            d_car_is_supersonic[tid] != 0U)
+        {
+            local_supersonic = 1;
+        }
+
+        if (acc.d_boost_sum != nullptr && d_car_boost != nullptr) {
+            local_boost_sum = d_car_boost[tid];
+        }
+    }
+
+    const unsigned mask = 0xFFFFFFFFu;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_blue_goals     += __shfl_down_sync(mask, local_blue_goals, offset);
+        local_orange_goals   += __shfl_down_sync(mask, local_orange_goals, offset);
+        local_aerial_touches += __shfl_down_sync(mask, local_aerial_touches, offset);
+        local_shots          += __shfl_down_sync(mask, local_shots, offset);
+        local_shot_speed_sum += __shfl_down_sync(mask, local_shot_speed_sum, offset);
+        local_demos          += __shfl_down_sync(mask, local_demos, offset);
+        local_supersonic     += __shfl_down_sync(mask, local_supersonic, offset);
+        local_boost_sum      += __shfl_down_sync(mask, local_boost_sum, offset);
+    }
+
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    if (lane == 0) {
+        s_blue_goals[warp]     = local_blue_goals;
+        s_orange_goals[warp]   = local_orange_goals;
+        s_aerial_touches[warp] = local_aerial_touches;
+        s_shots[warp]          = local_shots;
+        s_shot_speed_sum[warp] = local_shot_speed_sum;
+        s_demos[warp]          = local_demos;
+        s_supersonic[warp]     = local_supersonic;
+        s_boost_sum[warp]      = local_boost_sum;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        long long wbg = (lane < kNumWarps) ? s_blue_goals[lane] : 0;
+        long long wog = (lane < kNumWarps) ? s_orange_goals[lane] : 0;
+        long long wat = (lane < kNumWarps) ? s_aerial_touches[lane] : 0;
+        long long wsh = (lane < kNumWarps) ? s_shots[lane] : 0;
+        float     wss = (lane < kNumWarps) ? s_shot_speed_sum[lane] : 0.0f;
+        long long wdm = (lane < kNumWarps) ? s_demos[lane] : 0;
+        long long wssu = (lane < kNumWarps) ? s_supersonic[lane] : 0;
+        float     wbs = (lane < kNumWarps) ? s_boost_sum[lane] : 0.0f;
+
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            wbg  += __shfl_down_sync(mask, wbg, offset);
+            wog  += __shfl_down_sync(mask, wog, offset);
+            wat  += __shfl_down_sync(mask, wat, offset);
+            wsh  += __shfl_down_sync(mask, wsh, offset);
+            wss  += __shfl_down_sync(mask, wss, offset);
+            wdm  += __shfl_down_sync(mask, wdm, offset);
+            wssu += __shfl_down_sync(mask, wssu, offset);
+            wbs  += __shfl_down_sync(mask, wbs, offset);
+        }
+
+        if (lane == 0) {
+            if (acc.d_blue_goals != nullptr && wbg != 0) {
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(acc.d_blue_goals),
+                    static_cast<unsigned long long>(wbg));
+            }
+            if (acc.d_orange_goals != nullptr && wog != 0) {
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(acc.d_orange_goals),
+                    static_cast<unsigned long long>(wog));
+            }
+            if (acc.d_aerial_touches != nullptr && wat != 0) {
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(acc.d_aerial_touches),
+                    static_cast<unsigned long long>(wat));
+            }
+            if (acc.d_shots != nullptr && wsh != 0) {
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(acc.d_shots),
+                    static_cast<unsigned long long>(wsh));
+            }
+            if (acc.d_shot_speed_sum != nullptr && wss != 0.0f) {
+                atomicAdd(acc.d_shot_speed_sum, wss);
+            }
+            if (acc.d_demos != nullptr && wdm != 0) {
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(acc.d_demos),
+                    static_cast<unsigned long long>(wdm));
+            }
+            if (acc.d_supersonic_count != nullptr && wssu != 0) {
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(acc.d_supersonic_count),
+                    static_cast<unsigned long long>(wssu));
+            }
+            if (acc.d_boost_sum != nullptr && wbs != 0.0f) {
+                atomicAdd(acc.d_boost_sum, wbs);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void launch_add_i64(
@@ -838,6 +1023,108 @@ void launch_store_rollout_step_post(
         d_touches_acc,
         d_goals_acc,
         d_reward_sum_acc);
+    GIGALEARN_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_accumulate_step_telemetry(
+    uint32_t num_envs,
+    uint32_t cars_per_env,
+    float aerial_min_z,
+    const uint8_t* d_is_goal,
+    const uint8_t* d_scoring_team,
+    const uint32_t* d_delta_touches,
+    const uint32_t* d_delta_shots,
+    const uint32_t* d_delta_demos,
+    const float* d_ball_vel_x,
+    const float* d_ball_vel_y,
+    const float* d_ball_vel_z,
+    const float* d_car_pos_z,
+    const uint8_t* d_car_is_on_ground,
+    const uint8_t* d_car_is_supersonic,
+    const float* d_car_boost,
+    const StepTelemetryAccumulators& acc,
+    cudaStream_t stream)
+{
+    if (num_envs == 0U) {
+        return;
+    }
+    if (cars_per_env == 0U || cars_per_env > constants::MAX_CARS_PER_ENV) {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: cars_per_env must be in [1, MAX_CARS_PER_ENV]");
+    }
+    if (num_envs > (std::numeric_limits<uint32_t>::max)() / cars_per_env) {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: total_cars overflows uint32_t");
+    }
+    if (!std::isfinite(aerial_min_z)) {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: aerial_min_z must be finite");
+    }
+    if (acc.d_blue_goals == nullptr && acc.d_orange_goals == nullptr &&
+        acc.d_aerial_touches == nullptr && acc.d_shots == nullptr &&
+        acc.d_shot_speed_sum == nullptr && acc.d_demos == nullptr &&
+        acc.d_supersonic_count == nullptr && acc.d_boost_sum == nullptr)
+    {
+        return;
+    }
+
+    if ((acc.d_blue_goals != nullptr || acc.d_orange_goals != nullptr) &&
+        (d_is_goal == nullptr || d_scoring_team == nullptr))
+    {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: d_is_goal and d_scoring_team required for goal accumulators");
+    }
+    if (acc.d_aerial_touches != nullptr &&
+        (d_delta_touches == nullptr || d_car_pos_z == nullptr))
+    {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: d_delta_touches and d_car_pos_z required for d_aerial_touches");
+    }
+    if (acc.d_shots != nullptr && d_delta_shots == nullptr) {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: d_delta_shots required for d_shots");
+    }
+    if (acc.d_shot_speed_sum != nullptr &&
+        (d_delta_shots == nullptr || d_ball_vel_x == nullptr ||
+         d_ball_vel_y == nullptr || d_ball_vel_z == nullptr))
+    {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: d_delta_shots and d_ball_vel_* required for d_shot_speed_sum");
+    }
+    if (acc.d_demos != nullptr && d_delta_demos == nullptr) {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: d_delta_demos required for d_demos");
+    }
+    if (acc.d_supersonic_count != nullptr && d_car_is_supersonic == nullptr) {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: d_car_is_supersonic required for d_supersonic_count");
+    }
+    if (acc.d_boost_sum != nullptr && d_car_boost == nullptr) {
+        throw std::invalid_argument(
+            "launch_accumulate_step_telemetry: d_car_boost required for d_boost_sum");
+    }
+
+    const uint32_t total_cars = num_envs * cars_per_env;
+    constexpr uint32_t kBlockSize = 256U;
+    const uint32_t grid_size = (total_cars + kBlockSize - 1U) / kBlockSize;
+    k_accumulate_step_telemetry<kBlockSize><<<grid_size, kBlockSize, 0, stream>>>(
+        num_envs,
+        cars_per_env,
+        total_cars,
+        aerial_min_z,
+        d_is_goal,
+        d_scoring_team,
+        d_delta_touches,
+        d_delta_shots,
+        d_delta_demos,
+        d_ball_vel_x,
+        d_ball_vel_y,
+        d_ball_vel_z,
+        d_car_pos_z,
+        d_car_is_on_ground,
+        d_car_is_supersonic,
+        d_car_boost,
+        acc);
     GIGALEARN_CUDA_CHECK(cudaGetLastError());
 }
 

@@ -108,6 +108,36 @@ void launch_store_rollout_step_post(
     float* d_reward_sum_acc,
     cudaStream_t stream);
 
+struct StepTelemetryAccumulators {
+    int64_t* d_blue_goals = nullptr;       // [1]
+    int64_t* d_orange_goals = nullptr;     // [1]
+    int64_t* d_aerial_touches = nullptr;   // [1]
+    int64_t* d_shots = nullptr;            // [1]
+    float*   d_shot_speed_sum = nullptr;   // [1]
+    int64_t* d_demos = nullptr;            // [1]
+    int64_t* d_supersonic_count = nullptr; // [1]
+    float*   d_boost_sum = nullptr;        // [1]
+};
+
+void launch_accumulate_step_telemetry(
+    uint32_t num_envs,
+    uint32_t cars_per_env,
+    float aerial_min_z,
+    const uint8_t* d_is_goal,
+    const uint8_t* d_scoring_team,
+    const uint32_t* d_delta_touches,
+    const uint32_t* d_delta_shots,
+    const uint32_t* d_delta_demos,
+    const float* d_ball_vel_x,
+    const float* d_ball_vel_y,
+    const float* d_ball_vel_z,
+    const float* d_car_pos_z,
+    const uint8_t* d_car_is_on_ground,
+    const uint8_t* d_car_is_supersonic,
+    const float* d_car_boost,
+    const StepTelemetryAccumulators& acc,
+    cudaStream_t stream);
+
 void launch_extract_team_obs_and_masks(
     int64_t num_envs,
     int64_t cars_per_env,

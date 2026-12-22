@@ -71,6 +71,41 @@ struct SaveBoostRewardConfig {
     ZeroSumTermConfig zero_sum{};
 };
 
+struct AirTouchRewardConfig {
+    float weight = 0.0f;
+    float min_height = 250.0f;
+    float max_height = 1800.0f;
+    ZeroSumTermConfig zero_sum{};
+};
+
+struct AirDribbleRewardConfig {
+    float weight = 0.0f;
+    float min_height = 300.0f;
+    float max_ball_dist = 450.0f;
+    float min_goal_progress = 0.0f;
+    uint32_t max_streak = 6;
+    float max_gap_seconds = 0.75f;
+    ZeroSumTermConfig zero_sum{};
+};
+
+struct BallSpeedRewardConfig {
+    float weight = 0.0f;
+    float min_hit_speed = 300.0f;
+    float max_speed = 4000.0f;
+    ZeroSumTermConfig zero_sum{};
+};
+
+struct BoostPickupRewardConfig {
+    float weight = 0.0f;
+    ZeroSumTermConfig zero_sum{};
+};
+
+struct DemoRewardConfig {
+    float weight = 0.0f;
+    float demoed_scale = 0.0f;
+    ZeroSumTermConfig zero_sum{};
+};
+
 struct RewardConfig {
     GoalRewardConfig goal{};
     TouchRewardConfig touch{};
@@ -79,6 +114,26 @@ struct RewardConfig {
     VelocityPlayerToBallRewardConfig velocity_player_to_ball{};
     AlignBallGoalRewardConfig align_ball_goal{};
     SaveBoostRewardConfig save_boost{};
+    AirTouchRewardConfig air_touch{};
+    AirDribbleRewardConfig air_dribble{};
+    BallSpeedRewardConfig ball_speed{};
+    BoostPickupRewardConfig boost_pickup{};
+    DemoRewardConfig demo{};
+
+    void apply_global_zero_sum(bool enabled, float team_spirit, float opponent_scale) noexcept {
+        const ZeroSumTermConfig zs{enabled, team_spirit, opponent_scale};
+        touch.zero_sum = zs;
+        event.zero_sum = zs;
+        velocity_ball_to_goal.zero_sum = zs;
+        velocity_player_to_ball.zero_sum = zs;
+        align_ball_goal.zero_sum = zs;
+        save_boost.zero_sum = zs;
+        air_touch.zero_sum = zs;
+        air_dribble.zero_sum = zs;
+        ball_speed.zero_sum = zs;
+        boost_pickup.zero_sum = zs;
+        demo.zero_sum = zs;
+    }
 };
 
 // Non-owning device SoA view for pre-step snapshots, per-step deltas, and integer tick counters.
@@ -89,11 +144,21 @@ struct EventCountersSoA {
     uint32_t* __restrict__ prev_total_goals = nullptr;   // [total_cars]
     uint32_t* __restrict__ prev_total_assists = nullptr; // [total_cars]
 
+    float* __restrict__ prev_boost = nullptr;            // [total_cars]
+    uint8_t* __restrict__ prev_is_demoed = nullptr;      // [total_cars]
+    float* __restrict__ prev_ball_vel_x = nullptr;       // [num_envs]
+    float* __restrict__ prev_ball_vel_y = nullptr;       // [num_envs]
+    float* __restrict__ prev_ball_vel_z = nullptr;       // [num_envs]
+
     uint32_t* __restrict__ delta_touches = nullptr;      // [total_cars]
     uint32_t* __restrict__ delta_shots = nullptr;        // [total_cars]
     uint32_t* __restrict__ delta_saves = nullptr;        // [total_cars]
     uint32_t* __restrict__ delta_goals = nullptr;        // [total_cars]
     uint32_t* __restrict__ delta_assists = nullptr;      // [total_cars]
+    uint32_t* __restrict__ delta_demos = nullptr;        // [total_cars]
+
+    uint8_t* __restrict__ air_dribble_streak = nullptr;     // [total_cars]
+    uint32_t* __restrict__ ticks_since_air_touch = nullptr; // [total_cars]
 
     uint32_t* __restrict__ ticks_since_touch = nullptr;  // [num_envs]
     uint32_t* __restrict__ episode_ticks = nullptr;      // [num_envs]
@@ -107,11 +172,21 @@ struct DeviceEventBuffers {
     DeviceBuffer<uint32_t> prev_total_goals;
     DeviceBuffer<uint32_t> prev_total_assists;
 
+    DeviceBuffer<float> prev_boost;
+    DeviceBuffer<uint8_t> prev_is_demoed;
+    DeviceBuffer<float> prev_ball_vel_x;
+    DeviceBuffer<float> prev_ball_vel_y;
+    DeviceBuffer<float> prev_ball_vel_z;
+
     DeviceBuffer<uint32_t> delta_touches;
     DeviceBuffer<uint32_t> delta_shots;
     DeviceBuffer<uint32_t> delta_saves;
     DeviceBuffer<uint32_t> delta_goals;
     DeviceBuffer<uint32_t> delta_assists;
+    DeviceBuffer<uint32_t> delta_demos;
+
+    DeviceBuffer<uint8_t> air_dribble_streak;
+    DeviceBuffer<uint32_t> ticks_since_air_touch;
 
     DeviceBuffer<uint32_t> ticks_since_touch;
     DeviceBuffer<uint32_t> episode_ticks;
@@ -126,11 +201,21 @@ struct DeviceEventBuffers {
         prev_total_goals.allocate(total_cars);
         prev_total_assists.allocate(total_cars);
 
+        prev_boost.allocate(total_cars);
+        prev_is_demoed.allocate(total_cars);
+        prev_ball_vel_x.allocate(num_envs);
+        prev_ball_vel_y.allocate(num_envs);
+        prev_ball_vel_z.allocate(num_envs);
+
         delta_touches.allocate(total_cars);
         delta_shots.allocate(total_cars);
         delta_saves.allocate(total_cars);
         delta_goals.allocate(total_cars);
         delta_assists.allocate(total_cars);
+        delta_demos.allocate(total_cars);
+
+        air_dribble_streak.allocate(total_cars);
+        ticks_since_air_touch.allocate(total_cars);
 
         ticks_since_touch.allocate(num_envs);
         episode_ticks.allocate(num_envs);
@@ -143,11 +228,21 @@ struct DeviceEventBuffers {
         prev_total_goals.zero_async(stream);
         prev_total_assists.zero_async(stream);
 
+        prev_boost.zero_async(stream);
+        prev_is_demoed.zero_async(stream);
+        prev_ball_vel_x.zero_async(stream);
+        prev_ball_vel_y.zero_async(stream);
+        prev_ball_vel_z.zero_async(stream);
+
         delta_touches.zero_async(stream);
         delta_shots.zero_async(stream);
         delta_saves.zero_async(stream);
         delta_goals.zero_async(stream);
         delta_assists.zero_async(stream);
+        delta_demos.zero_async(stream);
+
+        air_dribble_streak.zero_async(stream);
+        ticks_since_air_touch.zero_async(stream);
 
         ticks_since_touch.zero_async(stream);
         episode_ticks.zero_async(stream);
@@ -161,11 +256,21 @@ struct DeviceEventBuffers {
         out.prev_total_goals = prev_total_goals.data();
         out.prev_total_assists = prev_total_assists.data();
 
+        out.prev_boost = prev_boost.data();
+        out.prev_is_demoed = prev_is_demoed.data();
+        out.prev_ball_vel_x = prev_ball_vel_x.data();
+        out.prev_ball_vel_y = prev_ball_vel_y.data();
+        out.prev_ball_vel_z = prev_ball_vel_z.data();
+
         out.delta_touches = delta_touches.data();
         out.delta_shots = delta_shots.data();
         out.delta_saves = delta_saves.data();
         out.delta_goals = delta_goals.data();
         out.delta_assists = delta_assists.data();
+        out.delta_demos = delta_demos.data();
+
+        out.air_dribble_streak = air_dribble_streak.data();
+        out.ticks_since_air_touch = ticks_since_air_touch.data();
 
         out.ticks_since_touch = ticks_since_touch.data();
         out.episode_ticks = episode_ticks.data();
@@ -177,6 +282,15 @@ void launch_snapshot_pre_step(
     const rocketsim_cuda::GameEventTrackerCarEventsSoA& events,
     const EventCountersSoA& counters,
     uint32_t total_cars,
+    cudaStream_t stream);
+
+void launch_snapshot_pre_step(
+    const rocketsim_cuda::BallStateSoA& ball,
+    const rocketsim_cuda::CarStateSoA& cars,
+    const rocketsim_cuda::GameEventTrackerCarEventsSoA& events,
+    const EventCountersSoA& counters,
+    uint32_t num_envs,
+    uint32_t cars_per_env,
     cudaStream_t stream);
 
 void launch_compute_deltas_and_terminals(
@@ -192,12 +306,53 @@ void launch_compute_deltas_and_terminals(
     uint8_t* d_reset_mask,
     cudaStream_t stream);
 
+void launch_compute_deltas_and_terminals(
+    const rocketsim_cuda::ArenaStateSoA& arena,
+    const rocketsim_cuda::CarStateSoA& cars,
+    const rocketsim_cuda::GameEventTrackerCarEventsSoA& events,
+    const EventCountersSoA& counters,
+    const TerminalConfig& terminal_cfg,
+    const RewardConfig& reward_cfg,
+    uint32_t num_envs,
+    uint32_t cars_per_env,
+    uint32_t tick_skip,
+    uint8_t* d_terminated,
+    uint8_t* d_truncated,
+    uint8_t* d_reset_mask,
+    cudaStream_t stream);
+
+void launch_compute_deltas_and_terminals_device(
+    const rocketsim_cuda::ArenaStateSoA& arena,
+    const rocketsim_cuda::CarStateSoA& cars,
+    const rocketsim_cuda::GameEventTrackerCarEventsSoA& events,
+    const EventCountersSoA& counters,
+    const TerminalConfig* d_terminal_cfg,
+    const RewardConfig* d_reward_cfg,
+    uint32_t num_envs,
+    uint32_t cars_per_env,
+    uint32_t tick_skip,
+    uint8_t* d_terminated,
+    uint8_t* d_truncated,
+    uint8_t* d_reset_mask,
+    cudaStream_t stream);
+
 void launch_compute_rewards_fused(
     const rocketsim_cuda::ArenaStateSoA& arena,
     const rocketsim_cuda::BallStateSoA& ball,
     const rocketsim_cuda::CarStateSoA& cars,
     const EventCountersSoA& counters,
     const RewardConfig& config,
+    uint32_t num_envs,
+    uint32_t cars_per_env,
+    float* d_rewards,
+    cudaStream_t stream);
+
+void launch_compute_rewards_fused_device(
+    const rocketsim_cuda::ArenaStateSoA& arena,
+    const rocketsim_cuda::BallStateSoA& ball,
+    const rocketsim_cuda::CarStateSoA& cars,
+    const EventCountersSoA& counters,
+    const RewardConfig* d_config,
     uint32_t num_envs,
     uint32_t cars_per_env,
     float* d_rewards,
