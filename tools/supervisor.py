@@ -58,9 +58,17 @@ PARAM_BOUNDS: dict[str, tuple[float, float, bool]] = {
     "reward_weights.save_boost": (0.0, 100.0, False),
     "reward_weights.demo": (0.0, 100.0, False),
     "reward_weights.demoed_scale": (-10.0, 10.0, False),
+    "reward_weights.flip_reset": (0.0, 100.0, False),
+    "reward_weights.double_tap": (0.0, 100.0, False),
+    "reward_weights.double_tap_goal": (0.0, 100.0, False),
+    "reward_weights.musty_flick": (0.0, 100.0, False),
+    "reward_weights.mechanical_goal": (0.0, 100.0, False),
+    "reward_weights.air_time": (0.0, 100.0, False),
     "reward_weights.zero_sum": (0.0, 1.0, True),
     "reward_weights.team_spirit": (0.0, 1.0, False),
     "reward_weights.opponent_scale": (0.0, 2.0, False),
+    # penalty_weights (subtracted from reward; stored as positive magnitudes)
+    "penalty_weights.spin_without_touch": (0.0, 100.0, False),
     # ppo
     "ppo.lr": (1e-6, 1e-2, False),
     "ppo.policy_lr": (1e-6, 1e-2, False),
@@ -76,6 +84,7 @@ PARAM_BOUNDS: dict[str, tuple[float, float, bool]] = {
     "ppo.max_grad_norm": (0.05, 20.0, False),
     # self_play
     "self_play.chance": (0.0, 1.0, False),
+    "self_play.pool_fraction": (0.0, 1.0, False),
     "self_play.snapshot_interval": (1000.0, 100000000.0, True),
     "self_play.timeout_seconds": (2.0, 600.0, False),
     "self_play.no_touch_timeout": (0.0, 120.0, False),
@@ -84,8 +93,16 @@ PARAM_BOUNDS: dict[str, tuple[float, float, bool]] = {
 ZERO_ACTIVATION_STEP: dict[str, float] = {
     "ppo.ent_coef": 0.01,
     "self_play.chance": 0.05,
+    "self_play.pool_fraction": 0.05,
     "self_play.no_touch_timeout": 5.0,
     "reward_weights.team_spirit": 0.1,
+    "reward_weights.flip_reset": 0.05,
+    "reward_weights.double_tap": 0.05,
+    "reward_weights.double_tap_goal": 0.1,
+    "reward_weights.musty_flick": 0.05,
+    "reward_weights.mechanical_goal": 0.1,
+    "reward_weights.air_time": 0.05,
+    "penalty_weights.spin_without_touch": 0.05,
 }
 
 FREESTYLE_METRIC_KEYS: tuple[str, ...] = (
@@ -98,6 +115,24 @@ FREESTYLE_METRIC_KEYS: tuple[str, ...] = (
     "mechanical_goal_pct",
     "air_time_pct",
     "spin_without_touch_pct",
+)
+
+REWARD_TERM_METRIC_KEYS: tuple[str, ...] = (
+    "reward_flip_reset",
+    "reward_double_tap",
+    "reward_double_tap_goal",
+    "reward_musty_flick",
+    "reward_mechanical_goal",
+    "reward_air_time",
+)
+
+PENALTY_METRIC_KEYS: tuple[str, ...] = ("penalty_spin_without_touch",)
+
+POOL_METRIC_KEYS: tuple[str, ...] = (
+    "pool_entries",
+    "pool_elo",
+    "pool_win_rate",
+    "pool_selected_id",
 )
 
 GUARD_METRIC_KEYS: tuple[str, ...] = (
@@ -153,9 +188,18 @@ def default_dynamic_config() -> dict[str, Any]:
             "save_boost": 0.0,
             "demo": 0.0,
             "demoed_scale": 0.0,
+            "flip_reset": 0.0,
+            "double_tap": 0.0,
+            "double_tap_goal": 0.0,
+            "musty_flick": 0.0,
+            "mechanical_goal": 0.0,
+            "air_time": 0.0,
             "zero_sum": False,
             "team_spirit": 0.0,
             "opponent_scale": 1.0,
+        },
+        "penalty_weights": {
+            "spin_without_touch": 0.0,
         },
         "ppo": {
             "lr": 3e-4,
@@ -173,6 +217,8 @@ def default_dynamic_config() -> dict[str, Any]:
         },
         "self_play": {
             "chance": 0.25,
+            "pool_fraction": 0.0,
+            "pool_sampling": "uniform",
             "snapshot_interval": 500000,
             "timeout_seconds": 300.0,
             "no_touch_timeout": 0.0,
@@ -216,6 +262,10 @@ class SupervisorConfig:
     api_key: str | None = None
     model: str | None = None
     opencode_cmd: str | None = None
+    reward_hack_guard: bool = False
+    reward_hack_spin_pct: float = 25.0
+    reward_hack_spin_rise: float = 5.0
+    reward_hack_airtime_dominance: float = 0.8
 
     def resolved_rollback_state_path(self) -> Path:
         if self.rollback_state_path is not None:
@@ -352,6 +402,14 @@ def clamp_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 set_nested(out, dotted_key, clamp_param_value(dotted_key, val))
             except (ValueError, TypeError):
                 pass
+
+    # self_play.pool_sampling is a hot-reloadable string enum validated by C++ (not a
+    # numeric PARAM_BOUNDS entry); preserve any provided string untouched.
+    raw_self_play = cfg.get("self_play")
+    if isinstance(raw_self_play, dict):
+        raw_sampling = raw_self_play.get("pool_sampling")
+        if isinstance(raw_sampling, str):
+            out["self_play"]["pool_sampling"] = raw_sampling
 
     mut = out["mutator_weights"]
     if sum(float(v) for v in mut.values()) <= 0.0:
@@ -512,13 +570,13 @@ def find_latest_guard_snapshot(metrics_rows: Sequence[dict[str, Any]]) -> dict[s
     return {}
 
 
-def check_rollback(
+def _check_standard_rollback(
     metrics_rows: Sequence[dict[str, Any]],
     state: dict[str, Any],
     rollback_elo_drop: float = 15.0,
     rollback_guard_drop: float = 0.15,
 ) -> tuple[bool, str, float | None, int | None]:
-    """Evaluate rollback triggers.
+    """Evaluate the standard rollback triggers.
 
     Triggers (in order): nan_count > 0, ELO drop >= rollback_elo_drop, or (only while
     pending_evaluation with a valid pre-edit guard baseline > 0) a relative drop
@@ -654,6 +712,150 @@ def check_rollback(
     return False, "", best_elo, best_update
 
 
+def _metric_float_or_zero(row: dict[str, Any], key: str) -> float:
+    """Return a finite metric value, or 0.0 when missing/non-finite/boolean."""
+    raw = row.get(key)
+    if _is_finite_number(raw):
+        return float(raw)
+    return 0.0
+
+
+def evaluate_reward_hacking(
+    metrics_rows: Sequence[dict[str, Any]],
+    spin_pct_threshold: float = 25.0,
+    spin_rise_threshold: float = 5.0,
+    airtime_dominance: float = 0.8,
+) -> list[str]:
+    """Evaluate the optional anti-reward-hacking rollback rules.
+
+    Returns a list of reason strings (empty when no rule fires):
+    - ``reward_hacking_spin_without_touch``: latest row's finite
+      ``spin_without_touch_pct`` >= ``spin_pct_threshold`` and rose by at least
+      ``spin_rise_threshold`` percentage points vs the earliest finite baseline row,
+      while neither ``air_dribble_events`` nor ``touches_per_min`` increased
+      (missing baseline values count as 0).
+    - ``reward_hacking_air_time_dominance``: latest row's ``reward_air_time`` share of
+      total ``reward_*`` term magnitudes (``REWARD_TERM_METRIC_KEYS``, non-finite or
+      missing treated as 0) is > 0, >= ``airtime_dominance``, and
+      ``flip_reset_events + double_tap_events + musty_flick_events +
+      air_dribble_events == 0``.
+    """
+    reasons: list[str] = []
+    if not metrics_rows:
+        return reasons
+
+    latest = metrics_rows[-1]
+
+    # 1. Spin-without-touch reward hacking.
+    latest_spin_raw = latest.get("spin_without_touch_pct")
+    if _is_finite_number(latest_spin_raw):
+        latest_spin = float(latest_spin_raw)
+        baseline_row: dict[str, Any] | None = None
+        baseline_spin: float | None = None
+        for row in metrics_rows:
+            raw = row.get("spin_without_touch_pct")
+            if _is_finite_number(raw):
+                baseline_row = row
+                baseline_spin = float(raw)
+                break
+        if baseline_row is not None and baseline_spin is not None:
+            rise = latest_spin - baseline_spin
+            if latest_spin >= spin_pct_threshold and rise >= spin_rise_threshold:
+                base_air = _metric_float_or_zero(baseline_row, "air_dribble_events")
+                latest_air = _metric_float_or_zero(latest, "air_dribble_events")
+                base_touches = _metric_float_or_zero(baseline_row, "touches_per_min")
+                latest_touches = _metric_float_or_zero(latest, "touches_per_min")
+                if latest_air <= base_air and latest_touches <= base_touches:
+                    reasons.append(
+                        f"reward_hacking_spin_without_touch: spin_without_touch_pct="
+                        f"{latest_spin:.2f}% >= threshold {spin_pct_threshold:.2f}% and rose "
+                        f"{rise:.2f}pp >= {spin_rise_threshold:.2f}pp vs baseline "
+                        f"{baseline_spin:.2f}% while air_dribble_events "
+                        f"({latest_air:g} vs {base_air:g}) and touches_per_min "
+                        f"({latest_touches:g} vs {base_touches:g}) did not increase"
+                    )
+
+    # 2. Air-time reward dominance without mechanic events.
+    reward_magnitudes = {
+        key: abs(_metric_float_or_zero(latest, key)) for key in REWARD_TERM_METRIC_KEYS
+    }
+    total_reward_magnitude = sum(reward_magnitudes.values())
+    if total_reward_magnitude > 0.0:
+        air_time_magnitude = reward_magnitudes["reward_air_time"]
+        share = air_time_magnitude / total_reward_magnitude
+        mechanic_events = sum(
+            _metric_float_or_zero(latest, key)
+            for key in (
+                "flip_reset_events",
+                "double_tap_events",
+                "musty_flick_events",
+                "air_dribble_events",
+            )
+        )
+        if (
+            air_time_magnitude > 0.0
+            and share >= airtime_dominance
+            and mechanic_events == 0.0
+        ):
+            reasons.append(
+                f"reward_hacking_air_time_dominance: reward_air_time share "
+                f"{share * 100.0:.1f}% >= {airtime_dominance * 100.0:.1f}% of total "
+                f"reward_* magnitude {total_reward_magnitude:.4f} with zero mechanic "
+                f"events (flip_reset+double_tap+musty_flick+air_dribble=0)"
+            )
+
+    return reasons
+
+
+def check_rollback(
+    metrics_rows: Sequence[dict[str, Any]],
+    state: dict[str, Any],
+    rollback_elo_drop: float = 15.0,
+    rollback_guard_drop: float = 0.15,
+    reward_hack_guard: bool = False,
+    reward_hack_spin_pct: float = 25.0,
+    reward_hack_spin_rise: float = 5.0,
+    reward_hack_airtime_dominance: float = 0.8,
+) -> tuple[bool, str, float | None, int | None]:
+    """Evaluate rollback triggers, optionally including anti-reward-hacking rules.
+
+    With ``reward_hack_guard=False`` (default) this is identical to the standard
+    nan_count / ELO / guard-eval rollback behavior. When enabled, any fired
+    anti-reward-hacking reasons are appended to the existing rollback reason (or
+    returned on their own when no standard trigger fired).
+
+    Returns (should_rollback, reason, observed_best_elo, observed_best_update).
+    """
+    should_rb, reason, best_elo, best_update = _check_standard_rollback(
+        metrics_rows,
+        state,
+        rollback_elo_drop=rollback_elo_drop,
+        rollback_guard_drop=rollback_guard_drop,
+    )
+    if not reward_hack_guard or not metrics_rows:
+        return should_rb, reason, best_elo, best_update
+
+    last_rollback_update = state.get("last_rollback_update")
+    latest_upd = int(metrics_rows[-1].get("update", 0))
+    if last_rollback_update is not None and latest_upd <= int(last_rollback_update):
+        return should_rb, reason, best_elo, best_update
+
+    hack_reasons = evaluate_reward_hacking(
+        metrics_rows,
+        spin_pct_threshold=reward_hack_spin_pct,
+        spin_rise_threshold=reward_hack_spin_rise,
+        airtime_dominance=reward_hack_airtime_dominance,
+    )
+    if not hack_reasons:
+        return should_rb, reason, best_elo, best_update
+
+    if should_rb and reason:
+        combined = "; ".join([reason, *hack_reasons])
+    else:
+        combined = "; ".join(hack_reasons)
+    return True, combined, best_elo, best_update
+
+
 def propose_rule_deltas(
     metrics_rows: Sequence[dict[str, Any]],
     current_config: dict[str, Any],
@@ -733,14 +935,22 @@ def _build_llm_prompt(
     tail = list(metrics_rows[-10:])
     base_cols = ["update", "elo", "approx_kl", "entropy", "explained_variance", "nan_count"]
     freestyle_cols = [k for k in FREESTYLE_METRIC_KEYS if any(k in r for r in tail)]
+    reward_cols = [
+        k
+        for k in (*REWARD_TERM_METRIC_KEYS, *PENALTY_METRIC_KEYS)
+        if any(k in r for r in tail)
+    ]
+    pool_cols = [k for k in POOL_METRIC_KEYS if any(k in r for r in tail)]
     guard_cols = [
         k for k in (*GUARD_METRIC_KEYS, "guard_episodes") if any(k in r for r in tail)
     ]
-    cols = base_cols + freestyle_cols + guard_cols
+    cols = base_cols + freestyle_cols + reward_cols + pool_cols + guard_cols
 
     def _fmt_cell(value: Any) -> str:
         if _is_finite_number(value):
             return f"{float(value):.6g}"
+        if isinstance(value, str):
+            return value.replace("|", "\\|") if value else '""'
         return "n/a"
 
     table_lines = [
@@ -768,17 +978,40 @@ def _build_llm_prompt(
         "structure/topology, structural fields (mode/num_envs/rollout_steps/hidden_dim/num_layers/"
         "layer_norm/activation/residual), or reward code. Only a JSON config patch inside "
         "PARAM_BOUNDS is allowed; unknown or structural keys are rejected as unknown_parameter.\n"
+        "- New Phase 5C parameters: reward_weights.flip_reset, reward_weights.double_tap, "
+        "reward_weights.double_tap_goal, reward_weights.musty_flick, reward_weights.mechanical_goal, "
+        "reward_weights.air_time, penalty_weights.spin_without_touch, and self_play.pool_fraction "
+        "(penalty is subtracted from reward; self_play.pool_sampling is a string enum validated "
+        "by C++, read-only here).\n"
+        "- Anti-reward-hacking guidance: do not raise reward_weights.air_time (or other aerial "
+        "weights) while spin_without_touch_pct rises without mechanic/touch gains; prefer "
+        "event-based mechanic weights (flip_reset, double_tap, double_tap_goal, musty_flick, "
+        "mechanical_goal) and penalty_weights.spin_without_touch; keep goal/touch as the "
+        "competitive base.\n"
         "- Fallback/no-op: if metrics look healthy, uncertain, or no safe bounded change applies, "
         'return empty deltas {"deltas": {}, "reason": "..."} (no-op).\n\n'
         "Allowed parameters (bounds):\n"
         f"{allowed_params}\n\n"
         "Tracked freestyle metrics:\n"
         f"  {', '.join(FREESTYLE_METRIC_KEYS)}\n"
+        "Tracked reward/penalty term telemetry (per agent-step raw weighted magnitude):\n"
+        f"  {', '.join(REWARD_TERM_METRIC_KEYS)}, {', '.join(PENALTY_METRIC_KEYS)}\n"
+        "Tracked pool metrics (emitted only when pool entries > 0):\n"
+        f"  {', '.join(POOL_METRIC_KEYS)}\n"
         "Tracked guard-eval metrics (fixed-seed eval vs frozen anchor):\n"
         f"  {', '.join(GUARD_METRIC_KEYS)}, guard_episodes\n"
         "Guard rollback rule: while pending evaluation after an edit, a relative drop > 15% "
         "(configurable) in guard_winrate or guard_freestyle_score triggers auto-rollback; "
-        "missing/invalid/zero-episode guard rows are ignored.\n\n"
+        "missing/invalid/zero-episode guard rows are ignored.\n"
+        "Anti-reward-hacking rollback rules (optional, --reward-hack-guard; disabled by default):\n"
+        "  - reward_hacking_spin_without_touch: rollback if latest spin_without_touch_pct >= "
+        "--reward-hack-spin-pct (default 25.0) and rose >= --reward-hack-spin-rise "
+        "(default 5.0 percentage points) vs the earliest finite baseline row while neither "
+        "air_dribble_events nor touches_per_min increased.\n"
+        "  - reward_hacking_air_time_dominance: rollback if reward_air_time share of total "
+        "reward_* term magnitudes >= --reward-hack-airtime-dominance (default 0.8) and "
+        "flip_reset_events + double_tap_events + musty_flick_events + air_dribble_events == 0 "
+        "(with total reward_* > 0).\n\n"
         f"Current config:\n{json.dumps(current_config, indent=2)}\n\n"
         f"Recent metrics table:\n{metrics_table}\n\n"
         f"Recent metrics JSON:\n{json.dumps(tail, indent=2)}\n"
@@ -932,6 +1165,10 @@ class Supervisor:
             state,
             rollback_elo_drop=self.cfg.rollback_elo_drop,
             rollback_guard_drop=self.cfg.rollback_guard_drop,
+            reward_hack_guard=self.cfg.reward_hack_guard,
+            reward_hack_spin_pct=self.cfg.reward_hack_spin_pct,
+            reward_hack_spin_rise=self.cfg.reward_hack_spin_rise,
+            reward_hack_airtime_dominance=self.cfg.reward_hack_airtime_dominance,
         )
         state["best_elo"] = best_elo
         state["best_update"] = best_update
@@ -1093,6 +1330,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.15,
         help="Relative guard metric drop (> fraction) triggering rollback (default: 0.15 = 15%%).",
     )
+    parser.add_argument(
+        "--reward-hack-guard",
+        action="store_true",
+        default=False,
+        help="Enable optional anti-reward-hacking rollback rules (default: off).",
+    )
+    parser.add_argument(
+        "--reward-hack-spin-pct",
+        type=float,
+        default=25.0,
+        help="spin_without_touch_pct threshold (%%) for the anti-hack guard (default: 25.0).",
+    )
+    parser.add_argument(
+        "--reward-hack-spin-rise",
+        type=float,
+        default=5.0,
+        help="Minimum spin_without_touch_pct rise (percentage points) vs baseline (default: 5.0).",
+    )
+    parser.add_argument(
+        "--reward-hack-airtime-dominance",
+        type=float,
+        default=0.8,
+        help="Minimum reward_air_time share of total reward_* magnitude (default: 0.8).",
+    )
     parser.add_argument("--api-base", default=None, help="OpenAI-compatible API base URL.")
     parser.add_argument("--api-key", default=None, help="API key for LLM endpoint.")
     parser.add_argument("--model", default=None, help="Model name for LLM endpoint.")
@@ -1120,6 +1381,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         api_key=args.api_key,
         model=args.model,
         opencode_cmd=args.opencode_cmd,
+        reward_hack_guard=args.reward_hack_guard,
+        reward_hack_spin_pct=args.reward_hack_spin_pct,
+        reward_hack_spin_rise=args.reward_hack_spin_rise,
+        reward_hack_airtime_dominance=args.reward_hack_airtime_dominance,
     )
     sup = Supervisor(cfg)
 
