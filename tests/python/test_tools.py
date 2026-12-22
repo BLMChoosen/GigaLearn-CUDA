@@ -799,3 +799,664 @@ def test_supervisor_auto_rollback_on_nan_count(tmp_path: Path) -> None:
     # Ensure no leftover .tmp files from atomic writes
     leftover_tmps = list(tmp_path.rglob("*.tmp"))
     assert leftover_tmps == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 5A W4 tests: new config params, guard metrics, guard rollback, LLM prompt
+# ---------------------------------------------------------------------------
+
+
+def _make_supervisor_paths(base: Path) -> tuple[Path, Path, Path, Path]:
+    base.mkdir(parents=True, exist_ok=True)
+    metrics_path = base / "metrics.jsonl"
+    config_path = base / "config.json"
+    log_path = base / "decision_log.md"
+    save_dir = base / "save"
+    save_dir.mkdir(exist_ok=True)
+    return metrics_path, config_path, log_path, save_dir
+
+
+def _supervisor_args(
+    metrics_path: Path,
+    config_path: Path,
+    log_path: Path,
+    save_dir: Path,
+    *extra: str,
+) -> list[str]:
+    return [
+        "--metrics",
+        str(metrics_path),
+        "--config",
+        str(config_path),
+        "--log",
+        str(log_path),
+        "--save-dir",
+        str(save_dir),
+        "--cooldown-updates",
+        "5",
+        "--rollback-guard-drop",
+        "0.15",
+        *extra,
+        "--once",
+    ]
+
+
+def test_supervisor_new_params_clamp_and_guardrails_rejection() -> None:
+    cfg = supervisor.default_dynamic_config()
+    for key in ("wall_air_dribble", "backboard_double_tap", "hood_flick_musty"):
+        assert key in cfg["mutator_weights"]
+        assert f"mutator_weights.{key}" in supervisor.PARAM_BOUNDS
+        assert supervisor.PARAM_BOUNDS[f"mutator_weights.{key}"] == (0.0, 100.0, False)
+    for key in ("policy_lr", "critic_lr", "shared_head_lr"):
+        assert key in cfg["ppo"]
+        assert supervisor.PARAM_BOUNDS[f"ppo.{key}"] == (1e-6, 1e-2, False)
+
+    dirty = {
+        "version": 2,
+        "mutator_weights": {
+            "kickoff": 0.0,
+            "wall_air_dribble": -3.0,
+            "backboard_double_tap": 250.0,
+            "hood_flick_musty": 42.5,
+        },
+        "ppo": {
+            "policy_lr": 99.0,
+            "critic_lr": 1e-9,
+            "shared_head_lr": float("nan"),
+        },
+    }
+    clamped = supervisor.clamp_config(dirty)
+    assert clamped["mutator_weights"]["wall_air_dribble"] == 0.0
+    assert clamped["mutator_weights"]["backboard_double_tap"] == 100.0
+    assert clamped["mutator_weights"]["hood_flick_musty"] == 42.5
+    assert clamped["mutator_weights"]["kickoff"] == 0.0  # nonzero total, no fallback
+    clamped_zero = supervisor.clamp_config(
+        {"mutator_weights": {k: 0.0 for k in cfg["mutator_weights"]}}
+    )
+    assert clamped_zero["mutator_weights"]["kickoff"] == 1.0  # all-zero fallback
+    assert clamped["ppo"]["policy_lr"] == 1e-2
+    assert clamped["ppo"]["critic_lr"] == 1e-6
+    assert clamped["ppo"]["shared_head_lr"] == cfg["ppo"]["shared_head_lr"]  # NaN -> default
+
+    base_cfg = supervisor.default_dynamic_config()
+    new_cfg, applied, rejected, blocked = supervisor.apply_guardrails(
+        base_cfg,
+        {
+            "ppo.policy_lr": 6e-4,  # +-25% cap -> 3.75e-4
+            "mutator_weights.wall_air_dribble": 100.0,  # zero current -> 0.05 cap
+            "mutator_weights.unknown_new": 1.0,
+            "structural.hidden_dim": 512,
+            "mode": "2v2",
+        },
+        latest_update=20,
+        last_edit_update=None,
+        cooldown_updates=10,
+        max_deltas=2,
+        max_rel_step=0.25,
+    )
+    assert blocked is False
+    assert set(applied.keys()) == {"ppo.policy_lr", "mutator_weights.wall_air_dribble"}
+    assert math.isclose(applied["ppo.policy_lr"], 3e-4 * 1.25, rel_tol=1e-6)
+    assert math.isclose(applied["mutator_weights.wall_air_dribble"], 0.05, rel_tol=1e-6)
+    assert rejected["mutator_weights.unknown_new"] == "unknown_parameter"
+    assert rejected["structural.hidden_dim"] == "unknown_parameter"
+    assert rejected["mode"] == "unknown_parameter"
+    assert new_cfg["version"] == base_cfg["version"] + 1
+    assert "structural" not in new_cfg
+    assert "mode" not in new_cfg
+
+
+def test_supervisor_guard_rollback_on_winrate_drop(tmp_path: Path) -> None:
+    metrics_path, config_path, log_path, save_dir = _make_supervisor_paths(tmp_path)
+    initial_cfg = supervisor.default_dynamic_config()
+    _write_json(config_path, initial_cfg)
+    args = _supervisor_args(metrics_path, config_path, log_path, save_dir, "--mode", "rule")
+
+    # Step 1: update=10 triggers rule edit and captures guard baseline from the row.
+    rows = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.08,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.80,
+            "guard_freestyle_score": 2.0,
+            "guard_air_dribble_per_min": 0.5,
+            "guard_episodes": 100,
+        }
+    ]
+    _write_jsonl(metrics_path, rows)
+    r1 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r1.returncode == 0, r1.stderr
+    d1 = json.loads(r1.stdout.strip().splitlines()[-1])
+    assert d1["action"] == "edit"
+    state1 = json.loads((save_dir / "rollback_state.json").read_text(encoding="utf-8"))
+    assert state1["pending_evaluation"] is True
+    assert state1["pre_edit_guard_winrate"] == pytest.approx(0.80)
+    assert state1["pre_edit_guard_freestyle_score"] == pytest.approx(2.0)
+    assert state1["pre_edit_guard_metrics"]["guard_episodes"] == pytest.approx(100.0)
+    assert state1["pre_edit_guard_metrics"]["guard_air_dribble_per_min"] == pytest.approx(0.5)
+
+    # Step 2: update=11 guard_winrate drops 25% (0.80 -> 0.60) > 15% -> rollback.
+    rows.append(
+        {
+            "update": 11,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.60,
+            "guard_freestyle_score": 1.9,
+            "guard_episodes": 100,
+        }
+    )
+    _write_jsonl(metrics_path, rows)
+    r2 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r2.returncode == 0, r2.stderr
+    d2 = json.loads(r2.stdout.strip().splitlines()[-1])
+    assert d2["action"] == "rollback"
+    assert d2["rolled_back"] is True
+    assert "guard_winrate dropped" in d2["rollback_reason"]
+    assert "guard" in d2["rollback_reason"].lower()
+    assert d2["guard_metrics"]["guard_winrate"] == pytest.approx(0.60)
+    assert d2["guard_baseline"]["guard_winrate"] == pytest.approx(0.80)
+
+    assert json.loads(config_path.read_text(encoding="utf-8")) == initial_cfg
+    rb_req = json.loads((save_dir / "rollback_request.json").read_text(encoding="utf-8"))
+    assert rb_req["target"] == "best"
+    assert rb_req["request_id"] == 1
+    assert "guard_winrate dropped" in rb_req["reason"]
+
+    state2 = json.loads((save_dir / "rollback_state.json").read_text(encoding="utf-8"))
+    assert state2["pending_evaluation"] is False
+    assert state2["prev_config"] is None
+    assert state2["pre_edit_guard_winrate"] is None
+    assert state2["pre_edit_guard_freestyle_score"] is None
+    assert state2["pre_edit_guard_metrics"] == {}
+    assert state2["rollback_count"] == 1
+    assert state2["next_request_id"] == 2
+    assert state2["last_rollback_update"] == 11
+
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "action=rollback update=11" in log_text
+    assert "Rollback Reason:" in log_text
+    assert "guard_winrate dropped" in log_text
+    assert "Guard Metrics:" in log_text
+    assert "Guard Baseline:" in log_text
+    assert "0.8" in log_text
+
+
+def test_supervisor_guard_rollback_on_freestyle_score_drop(tmp_path: Path) -> None:
+    metrics_path, config_path, log_path, save_dir = _make_supervisor_paths(tmp_path)
+    initial_cfg = supervisor.default_dynamic_config()
+    _write_json(config_path, initial_cfg)
+    args = _supervisor_args(metrics_path, config_path, log_path, save_dir, "--mode", "rule")
+
+    rows = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.08,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.80,
+            "guard_freestyle_score": 2.00,
+            "guard_episodes": 100,
+        }
+    ]
+    _write_jsonl(metrics_path, rows)
+    r1 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r1.returncode == 0, r1.stderr
+    assert json.loads(r1.stdout.strip().splitlines()[-1])["action"] == "edit"
+
+    # Winrate stable, freestyle score drops 25% (2.0 -> 1.5) > 15%.
+    rows.append(
+        {
+            "update": 11,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.80,
+            "guard_freestyle_score": 1.50,
+            "guard_episodes": 100,
+        }
+    )
+    _write_jsonl(metrics_path, rows)
+    r2 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r2.returncode == 0, r2.stderr
+    d2 = json.loads(r2.stdout.strip().splitlines()[-1])
+    assert d2["action"] == "rollback"
+    assert "guard_freestyle_score dropped" in d2["rollback_reason"]
+    assert "freestyle" in d2["rollback_reason"]
+    rb_req = json.loads((save_dir / "rollback_request.json").read_text(encoding="utf-8"))
+    assert "guard_freestyle_score" in rb_req["reason"]
+    assert json.loads(config_path.read_text(encoding="utf-8")) == initial_cfg
+
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "guard_freestyle_score dropped" in log_text
+    assert "Guard Metrics:" in log_text
+
+
+def test_supervisor_guard_drop_below_threshold_does_not_rollback(tmp_path: Path) -> None:
+    metrics_path, config_path, log_path, save_dir = _make_supervisor_paths(tmp_path)
+    initial_cfg = supervisor.default_dynamic_config()
+    _write_json(config_path, initial_cfg)
+    args = _supervisor_args(metrics_path, config_path, log_path, save_dir, "--mode", "rule")
+
+    rows = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.08,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.80,
+            "guard_freestyle_score": 2.00,
+            "guard_episodes": 100,
+        }
+    ]
+    _write_jsonl(metrics_path, rows)
+    r1 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r1.returncode == 0, r1.stderr
+    assert json.loads(r1.stdout.strip().splitlines()[-1])["action"] == "edit"
+    edited_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    assert edited_cfg["version"] == initial_cfg["version"] + 1
+
+    # 10% winrate drop and 7.5% freestyle drop: below 15%, no rollback.
+    rows.append(
+        {
+            "update": 11,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.72,
+            "guard_freestyle_score": 1.85,
+            "guard_episodes": 100,
+        }
+    )
+    _write_jsonl(metrics_path, rows)
+    r2 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r2.returncode == 0, r2.stderr
+    d2 = json.loads(r2.stdout.strip().splitlines()[-1])
+    assert d2["action"] != "rollback"
+    assert d2["rolled_back"] is False
+    assert not (save_dir / "rollback_request.json").exists()
+    assert json.loads(config_path.read_text(encoding="utf-8")) == edited_cfg
+    state = json.loads((save_dir / "rollback_state.json").read_text(encoding="utf-8"))
+    assert state["pending_evaluation"] is True
+    assert state["rollback_count"] == 0
+
+    # Direct strict-> threshold semantics (drop == threshold does not trigger).
+    state_direct = {
+        "pending_evaluation": True,
+        "last_edit_update": 10,
+        "pre_edit_guard_winrate": 1.0,
+        "pre_edit_guard_freestyle_score": 2.0,
+    }
+    row_eq = {
+        "update": 11,
+        "guard_winrate": 0.8,
+        "guard_freestyle_score": 2.0,
+        "guard_episodes": 100,
+    }
+    should, _, _, _ = supervisor.check_rollback(
+        [row_eq], state_direct, 15.0, 0.2
+    )
+    assert should is False
+    row_gt = dict(row_eq, guard_winrate=0.79)
+    should2, reason2, _, _ = supervisor.check_rollback(
+        [row_gt], state_direct, rollback_guard_drop=0.2
+    )
+    assert should2 is True
+    assert "guard_winrate dropped" in reason2
+
+
+def test_supervisor_guard_absent_or_invalid_does_not_rollback(tmp_path: Path) -> None:
+    # Case 1: no guard keys at all -> only ELO/nan rules apply.
+    metrics_path, config_path, log_path, save_dir = _make_supervisor_paths(tmp_path / "absent")
+    initial_cfg = supervisor.default_dynamic_config()
+    _write_json(config_path, initial_cfg)
+    args = _supervisor_args(metrics_path, config_path, log_path, save_dir, "--mode", "rule")
+
+    rows = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.08,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+        }
+    ]
+    _write_jsonl(metrics_path, rows)
+    r1 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r1.returncode == 0, r1.stderr
+    assert json.loads(r1.stdout.strip().splitlines()[-1])["action"] == "edit"
+
+    rows.append(
+        {
+            "update": 11,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+        }
+    )
+    _write_jsonl(metrics_path, rows)
+    r2 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r2.returncode == 0, r2.stderr
+    d2 = json.loads(r2.stdout.strip().splitlines()[-1])
+    assert d2["action"] != "rollback"
+    assert not (save_dir / "rollback_request.json").exists()
+
+    # Case 2: baseline 0 and latest missing/null -> no guard rollback (no div-by-zero).
+    metrics2, config2, log2, save2 = _make_supervisor_paths(tmp_path / "zero")
+    _write_json(config2, supervisor.default_dynamic_config())
+    args2 = _supervisor_args(metrics2, config2, log2, save2, "--mode", "rule")
+
+    rows2 = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.08,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.0,
+            "guard_freestyle_score": 0.0,
+            "guard_episodes": 100,
+        }
+    ]
+    _write_jsonl(metrics2, rows2)
+    r3 = _run_tool(SUPERVISOR_SCRIPT, args2)
+    assert r3.returncode == 0, r3.stderr
+    assert json.loads(r3.stdout.strip().splitlines()[-1])["action"] == "edit"
+
+    rows2.append(
+        {
+            "update": 11,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.0,
+            "guard_freestyle_score": 0.0,
+            "guard_episodes": 100,
+        }
+    )
+    _write_jsonl(metrics2, rows2)
+    r4 = _run_tool(SUPERVISOR_SCRIPT, args2)
+    assert r4.returncode == 0, r4.stderr
+    assert json.loads(r4.stdout.strip().splitlines()[-1])["action"] != "rollback"
+    assert not (save2 / "rollback_request.json").exists()
+
+    # Case 3: valid baseline but latest guard values null/absent and episodes=0 -> no rollback.
+    metrics3, config3, log3, save3 = _make_supervisor_paths(tmp_path / "null_latest")
+    _write_json(config3, supervisor.default_dynamic_config())
+    args3 = _supervisor_args(metrics3, config3, log3, save3, "--mode", "rule")
+    rows3 = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.08,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.80,
+            "guard_freestyle_score": 2.0,
+            "guard_episodes": 100,
+        }
+    ]
+    _write_jsonl(metrics3, rows3)
+    r5 = _run_tool(SUPERVISOR_SCRIPT, args3)
+    assert r5.returncode == 0, r5.stderr
+    assert json.loads(r5.stdout.strip().splitlines()[-1])["action"] == "edit"
+    rows3.append(
+        {
+            "update": 11,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": None,
+            "guard_freestyle_score": None,
+            "guard_episodes": 100,
+        }
+    )
+    _write_jsonl(metrics3, rows3)
+    r6 = _run_tool(SUPERVISOR_SCRIPT, args3)
+    assert r6.returncode == 0, r6.stderr
+    assert json.loads(r6.stdout.strip().splitlines()[-1])["action"] != "rollback"
+    assert not (save3 / "rollback_request.json").exists()
+
+    # Case 4: invalid guard row (guard_episodes == 0) -> ignored, no rollback.
+    state_bad = {
+        "pending_evaluation": True,
+        "last_edit_update": 10,
+        "pre_edit_guard_winrate": 0.80,
+        "pre_edit_guard_freestyle_score": 2.0,
+    }
+    bad_rows = [
+        {
+            "update": 11,
+            "guard_winrate": 0.1,
+            "guard_freestyle_score": 0.1,
+            "guard_episodes": 0,
+        }
+    ]
+    should_bad, reason_bad, _, _ = supervisor.check_rollback(bad_rows, state_bad)
+    assert should_bad is False
+    assert reason_bad == ""
+
+
+def test_supervisor_dry_run_guard_drop_logs_rollback_without_mutation(tmp_path: Path) -> None:
+    metrics_path, config_path, log_path, save_dir = _make_supervisor_paths(tmp_path)
+    initial_cfg = supervisor.default_dynamic_config()
+    _write_json(config_path, initial_cfg)
+    args = _supervisor_args(metrics_path, config_path, log_path, save_dir, "--mode", "rule")
+
+    rows = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.08,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.80,
+            "guard_freestyle_score": 2.0,
+            "guard_episodes": 100,
+        }
+    ]
+    _write_jsonl(metrics_path, rows)
+    r1 = _run_tool(SUPERVISOR_SCRIPT, args)
+    assert r1.returncode == 0, r1.stderr
+    assert json.loads(r1.stdout.strip().splitlines()[-1])["action"] == "edit"
+
+    rows.append(
+        {
+            "update": 11,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "guard_winrate": 0.55,
+            "guard_freestyle_score": 1.8,
+            "guard_episodes": 100,
+        }
+    )
+    _write_jsonl(metrics_path, rows)
+
+    config_before = config_path.read_bytes()
+    state_path = save_dir / "rollback_state.json"
+    state_before = state_path.read_bytes()
+    dry_args = _run_tool(
+        SUPERVISOR_SCRIPT,
+        [
+            "--metrics",
+            str(metrics_path),
+            "--config",
+            str(config_path),
+            "--log",
+            str(log_path),
+            "--save-dir",
+            str(save_dir),
+            "--mode",
+            "rule",
+            "--rollback-guard-drop",
+            "0.15",
+            "--dry-run",
+            "--once",
+        ],
+    )
+    assert dry_args.returncode == 0, dry_args.stderr
+    decision = json.loads(dry_args.stdout.strip().splitlines()[-1])
+    assert decision["action"] == "rollback"
+    assert decision["dry_run"] is True
+    assert decision["rolled_back"] is True
+    assert "guard_winrate dropped" in decision["rollback_reason"]
+    assert "guard_baseline" in decision
+
+    # Dry-run: config/rollback_state untouched, no rollback_request written.
+    assert config_path.read_bytes() == config_before
+    assert state_path.read_bytes() == state_before
+    assert not (save_dir / "rollback_request.json").exists()
+
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "[DRY-RUN] action=rollback update=11" in log_text
+    assert "Rollback Reason:" in log_text
+    assert "guard_winrate dropped" in log_text
+    assert "Guard Metrics:" in log_text
+    assert "Guard Baseline:" in log_text
+
+
+def test_supervisor_llm_prompt_and_mock_response_guardrails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = supervisor.default_dynamic_config()
+    rows = [
+        {
+            "update": 10,
+            "elo": 1000.0,
+            "approx_kl": 0.01,
+            "entropy": 0.5,
+            "explained_variance": 0.5,
+            "nan_count": 0,
+            "air_dribble_events": 3,
+            "flip_reset_events": 1,
+            "double_tap_events": 2,
+            "double_tap_goals": 1,
+            "musty_flick_events": 4,
+            "mechanical_goals": 2,
+            "mechanical_goal_pct": 12.5,
+            "air_time_pct": 8.0,
+            "spin_without_touch_pct": 1.5,
+            "guard_winrate": 0.75,
+            "guard_air_dribble_per_min": 0.4,
+            "guard_flip_reset_per_min": 0.2,
+            "guard_double_tap_per_min": 0.3,
+            "guard_musty_per_min": 0.1,
+            "guard_mechanical_goal_pct": 20.0,
+            "guard_freestyle_score": 1.4,
+            "guard_episodes": 100,
+        }
+    ]
+    prompt = supervisor._build_llm_prompt(rows, cfg)
+    for name in (
+        *supervisor.FREESTYLE_METRIC_KEYS,
+        *supervisor.GUARD_METRIC_KEYS,
+        "guard_episodes",
+    ):
+        assert name in prompt
+    lowered = prompt.lower()
+    assert "param_bounds" in lowered
+    assert "never edit cuda" in lowered
+    assert "observation builder" in lowered or "obs builder" in lowered
+    assert "action space" in lowered
+    assert "network structure" in lowered or "topology" in lowered
+    assert "structural fields" in lowered
+    assert "reward code" in lowered
+    assert "+-25%" in prompt
+    assert "at most 2" in lowered
+    assert "cooldown" in lowered
+    assert "docs/supervisor_prompt.md" in lowered
+    assert "no-op" in lowered or "empty deltas" in lowered
+
+    response_content = json.dumps(
+        {
+            "deltas": {
+                "ppo.policy_lr": 3.4e-4,
+                "mutator_weights.hood_flick_musty": 1.0,
+                "processor.structural.activation": "silu",
+                "structural.hidden_dim": 512,
+                "unknown.param": 2.0,
+            },
+            "reason": "mock tuning proposal",
+        }
+    )
+    response_body = json.dumps(
+        {"choices": [{"message": {"content": response_content}}]}
+    ).encode("utf-8")
+
+    class _FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self):
+            return response_body
+
+    captured: dict[str, object] = {}
+
+    def _fake_urlopen(req, timeout=60):
+        captured["url"] = getattr(req, "full_url", None)
+        body = getattr(req, "data", b"{}")
+        try:
+            captured["payload"] = json.loads(body.decode("utf-8"))
+        except Exception:
+            captured["payload"] = {}
+        return _FakeResponse()
+
+    monkeypatch.setattr(supervisor.urllib.request, "urlopen", _fake_urlopen)
+    sup_cfg = supervisor.SupervisorConfig(api_base="http://mock.invalid/v1", api_key="k")
+    deltas, reason = supervisor.propose_llm_deltas(rows, cfg, sup_cfg)
+    assert reason == "mock tuning proposal"
+    assert deltas["ppo.policy_lr"] == pytest.approx(3.4e-4)
+    assert captured["url"] == "http://mock.invalid/v1/chat/completions"
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    prompt_sent = payload["messages"][0]["content"]
+    assert "guard_freestyle_score" in prompt_sent
+    assert "spin_without_touch_pct" in prompt_sent
+
+    new_cfg, applied, rejected, blocked = supervisor.apply_guardrails(
+        cfg,
+        deltas,
+        latest_update=20,
+        last_edit_update=None,
+        cooldown_updates=10,
+        max_deltas=2,
+        max_rel_step=0.25,
+    )
+    assert blocked is False
+    assert applied["ppo.policy_lr"] == pytest.approx(3.4e-4)
+    assert applied["mutator_weights.hood_flick_musty"] == pytest.approx(0.05)
+    assert rejected["processor.structural.activation"] == "unknown_parameter"
+    assert rejected["structural.hidden_dim"] == "unknown_parameter"
+    assert rejected["unknown.param"] == "unknown_parameter"
+    assert new_cfg["version"] == cfg["version"] + 1

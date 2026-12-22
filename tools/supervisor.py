@@ -32,6 +32,9 @@ PARAM_BOUNDS: dict[str, tuple[float, float, bool]] = {
     "mutator_weights.double_tap": (0.0, 100.0, False),
     "mutator_weights.wall_play": (0.0, 100.0, False),
     "mutator_weights.replay": (0.0, 100.0, False),
+    "mutator_weights.wall_air_dribble": (0.0, 100.0, False),
+    "mutator_weights.backboard_double_tap": (0.0, 100.0, False),
+    "mutator_weights.hood_flick_musty": (0.0, 100.0, False),
     # replay_bucket_weights (float)
     "replay_bucket_weights.ground": (0.0, 100.0, False),
     "replay_bucket_weights.aerial": (0.0, 100.0, False),
@@ -60,6 +63,9 @@ PARAM_BOUNDS: dict[str, tuple[float, float, bool]] = {
     "reward_weights.opponent_scale": (0.0, 2.0, False),
     # ppo
     "ppo.lr": (1e-6, 1e-2, False),
+    "ppo.policy_lr": (1e-6, 1e-2, False),
+    "ppo.critic_lr": (1e-6, 1e-2, False),
+    "ppo.shared_head_lr": (1e-6, 1e-2, False),
     "ppo.ent_coef": (0.0, 0.2, False),
     "ppo.gamma": (0.80, 0.9999, False),
     "ppo.gae_lambda": (0.50, 1.0, False),
@@ -82,6 +88,28 @@ ZERO_ACTIVATION_STEP: dict[str, float] = {
     "reward_weights.team_spirit": 0.1,
 }
 
+FREESTYLE_METRIC_KEYS: tuple[str, ...] = (
+    "air_dribble_events",
+    "flip_reset_events",
+    "double_tap_events",
+    "double_tap_goals",
+    "musty_flick_events",
+    "mechanical_goals",
+    "mechanical_goal_pct",
+    "air_time_pct",
+    "spin_without_touch_pct",
+)
+
+GUARD_METRIC_KEYS: tuple[str, ...] = (
+    "guard_winrate",
+    "guard_air_dribble_per_min",
+    "guard_flip_reset_per_min",
+    "guard_double_tap_per_min",
+    "guard_musty_per_min",
+    "guard_mechanical_goal_pct",
+    "guard_freestyle_score",
+)
+
 
 def default_dynamic_config() -> dict[str, Any]:
     return {
@@ -97,6 +125,9 @@ def default_dynamic_config() -> dict[str, Any]:
             "double_tap": 0.0,
             "wall_play": 0.0,
             "replay": 0.0,
+            "wall_air_dribble": 0.0,
+            "backboard_double_tap": 0.0,
+            "hood_flick_musty": 0.0,
         },
         "replay_bucket_weights": {
             "ground": 0.2,
@@ -128,6 +159,9 @@ def default_dynamic_config() -> dict[str, Any]:
         },
         "ppo": {
             "lr": 3e-4,
+            "policy_lr": 3e-4,
+            "critic_lr": 3e-4,
+            "shared_head_lr": 3e-4,
             "ent_coef": 0.01,
             "gamma": 0.99,
             "gae_lambda": 0.95,
@@ -154,6 +188,9 @@ def default_rollback_state() -> dict[str, Any]:
         "last_edit_update": None,
         "last_rollback_update": None,
         "pre_edit_elo": None,
+        "pre_edit_guard_winrate": None,
+        "pre_edit_guard_freestyle_score": None,
+        "pre_edit_guard_metrics": {},
         "prev_config": None,
         "pending_evaluation": False,
         "next_request_id": 1,
@@ -171,6 +208,7 @@ class SupervisorConfig:
     mode: str = "rule"  # dry-run | rule | llm
     cooldown_updates: int = 10
     rollback_elo_drop: float = 15.0
+    rollback_guard_drop: float = 0.15
     max_deltas_per_window: int = 2
     max_rel_step: float = 0.25
     poll_seconds: float = 15.0
@@ -201,6 +239,8 @@ class SupervisorDecision:
     rollback_reason: str = ""
     reason: str = ""
     resulting_config: dict[str, Any] | None = None
+    guard_metrics: dict[str, Any] = field(default_factory=dict)
+    guard_baseline: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -214,6 +254,8 @@ class SupervisorDecision:
             "rolled_back": self.rolled_back,
             "rollback_reason": self.rollback_reason,
             "reason": self.reason,
+            "guard_metrics": self.guard_metrics,
+            "guard_baseline": self.guard_baseline,
         }
 
 
@@ -433,12 +475,56 @@ def load_metrics(metrics_path: str | os.PathLike[str]) -> list[dict[str, Any]]:
     return rows
 
 
+def _guard_episodes_valid(row: dict[str, Any]) -> bool:
+    """If guard_episodes is present it must be finite and > 0 (non-empty evaluation)."""
+    if "guard_episodes" not in row:
+        return True
+    raw = row.get("guard_episodes")
+    if raw is None:
+        return False
+    if not _is_finite_number(raw):
+        return False
+    return float(raw) > 0.0
+
+
+def _guard_snapshot_from_row(row: dict[str, Any]) -> dict[str, float]:
+    """Extract finite guard metrics from one metrics row; {} if invalid/absent."""
+    if not _guard_episodes_valid(row):
+        return {}
+    snap: dict[str, float] = {}
+    for key in GUARD_METRIC_KEYS:
+        val = row.get(key)
+        if _is_finite_number(val):
+            snap[key] = float(val)
+    if "guard_winrate" not in snap and "guard_freestyle_score" not in snap:
+        return {}
+    if "guard_episodes" in row and _is_finite_number(row.get("guard_episodes")):
+        snap["guard_episodes"] = float(row["guard_episodes"])
+    return snap
+
+
+def find_latest_guard_snapshot(metrics_rows: Sequence[dict[str, Any]]) -> dict[str, float]:
+    """Return the latest valid (finite, non-empty) guard metric snapshot, or {}."""
+    for row in reversed(list(metrics_rows)):
+        snap = _guard_snapshot_from_row(row)
+        if snap:
+            return snap
+    return {}
+
+
 def check_rollback(
     metrics_rows: Sequence[dict[str, Any]],
     state: dict[str, Any],
     rollback_elo_drop: float = 15.0,
+    rollback_guard_drop: float = 0.15,
 ) -> tuple[bool, str, float | None, int | None]:
-    """Evaluate rollback triggers (nan_count > 0 or ELO drop >= rollback_elo_drop).
+    """Evaluate rollback triggers.
+
+    Triggers (in order): nan_count > 0, ELO drop >= rollback_elo_drop, or (only while
+    pending_evaluation with a valid pre-edit guard baseline > 0) a relative drop
+    > rollback_guard_drop in guard_winrate and/or guard_freestyle_score on a valid
+    guard-eval metrics row after the last edit/rollback update. Guard rows with
+    guard_episodes <= 0 or non-finite values are ignored.
 
     Returns (should_rollback, reason, observed_best_elo, observed_best_update).
     """
@@ -500,6 +586,70 @@ def check_rollback(
                     best_elo,
                     best_update,
                 )
+
+    # Guard evaluation rollback: only while an edit is pending evaluation with a valid
+    # baseline captured at the last edit, and only from a valid guard-eval row after it.
+    if state.get("pending_evaluation", False):
+        last_edit_update = state.get("last_edit_update")
+        last_rb_update = state.get("last_rollback_update")
+        cutoff: int | None = None
+        for cand in (last_edit_update, last_rb_update):
+            if cand is not None:
+                cutoff = int(cand) if cutoff is None else max(cutoff, int(cand))
+
+        ordered_rows = sorted(metrics_rows, key=lambda r: int(r.get("update", 0)))
+        latest_guard_row: dict[str, Any] | None = None
+        for row in ordered_rows:
+            upd = int(row.get("update", 0))
+            if cutoff is not None and upd <= cutoff:
+                continue
+            has_guard_key = any(k in row for k in GUARD_METRIC_KEYS) or (
+                "guard_episodes" in row
+            )
+            if has_guard_key:
+                latest_guard_row = row
+
+        if latest_guard_row is not None and _guard_episodes_valid(latest_guard_row):
+            latest_guard = _guard_snapshot_from_row(latest_guard_row)
+            baseline_metrics = state.get("pre_edit_guard_metrics")
+            if not isinstance(baseline_metrics, dict):
+                baseline_metrics = {}
+            base_win = state.get("pre_edit_guard_winrate")
+            if base_win is None:
+                base_win = baseline_metrics.get("guard_winrate")
+            base_score = state.get("pre_edit_guard_freestyle_score")
+            if base_score is None:
+                base_score = baseline_metrics.get("guard_freestyle_score")
+
+            guard_reasons: list[str] = []
+            if (
+                "guard_winrate" in latest_guard
+                and _is_finite_number(base_win)
+                and float(base_win) > 0.0
+            ):
+                latest_val = latest_guard["guard_winrate"]
+                rel_drop = (float(base_win) - latest_val) / float(base_win)
+                if rel_drop > rollback_guard_drop:
+                    guard_reasons.append(
+                        f"guard_winrate dropped by {rel_drop * 100.0:.1f}% "
+                        f"(latest={latest_val:.4f} vs pre_edit_guard_winrate={float(base_win):.4f}, "
+                        f"threshold={rollback_guard_drop * 100.0:.1f}%)"
+                    )
+            if (
+                "guard_freestyle_score" in latest_guard
+                and _is_finite_number(base_score)
+                and float(base_score) > 0.0
+            ):
+                latest_val = latest_guard["guard_freestyle_score"]
+                rel_drop = (float(base_score) - latest_val) / float(base_score)
+                if rel_drop > rollback_guard_drop:
+                    guard_reasons.append(
+                        f"guard_freestyle_score dropped by {rel_drop * 100.0:.1f}% "
+                        f"(latest={latest_val:.4f} vs pre_edit_guard_freestyle_score={float(base_score):.4f}, "
+                        f"threshold={rollback_guard_drop * 100.0:.1f}%)"
+                    )
+            if guard_reasons:
+                return True, "; ".join(guard_reasons), best_elo, best_update
 
     return False, "", best_elo, best_update
 
@@ -581,14 +731,57 @@ def _build_llm_prompt(
     current_config: dict[str, Any],
 ) -> str:
     tail = list(metrics_rows[-10:])
+    base_cols = ["update", "elo", "approx_kl", "entropy", "explained_variance", "nan_count"]
+    freestyle_cols = [k for k in FREESTYLE_METRIC_KEYS if any(k in r for r in tail)]
+    guard_cols = [
+        k for k in (*GUARD_METRIC_KEYS, "guard_episodes") if any(k in r for r in tail)
+    ]
+    cols = base_cols + freestyle_cols + guard_cols
+
+    def _fmt_cell(value: Any) -> str:
+        if _is_finite_number(value):
+            return f"{float(value):.6g}"
+        return "n/a"
+
+    table_lines = [
+        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join("---" for _ in cols) + " |",
+    ]
+    for row in tail:
+        table_lines.append("| " + " | ".join(_fmt_cell(row.get(c)) for c in cols) + " |")
+    metrics_table = "\n".join(table_lines)
+
+    allowed_params = "\n".join(
+        f"  - {key}: [{lo}, {hi}]" + (" (integer)" if is_int else "")
+        for key, (lo, hi, is_int) in PARAM_BOUNDS.items()
+    )
     return (
         "You are an autonomous RL training supervisor for GigaLearn-CUDA (Rocket League PPO).\n"
-        "Respond ONLY with a valid JSON object: "
-        '{"deltas": {"<section.param>": <number>, ...}, "reason": "<short explanation>"}.\n'
-        "Constraints: propose at most 2 parameter deltas; each relative change <= +-25%; "
-        "return empty deltas {} if training looks healthy.\n\n"
+        "Respond ONLY with a valid JSON object matching this schema:\n"
+        '{"deltas": {"<section.param>": <number>, ...}, "reason": "<short explanation>"}\n'
+        "Full policy/template: docs/SUPERVISOR_PROMPT.md.\n\n"
+        "Rules for the JSON patch:\n"
+        "- Only keys listed below in PARAM_BOUNDS may be edited; they are JSON dynamic-config values.\n"
+        "- Propose at most 2 parameter deltas per window; each relative change must be within "
+        "+-25% of the current value; respect the cooldown between edits.\n"
+        "- Prohibited: never edit CUDA/C++ source, observation builder, action space, network "
+        "structure/topology, structural fields (mode/num_envs/rollout_steps/hidden_dim/num_layers/"
+        "layer_norm/activation/residual), or reward code. Only a JSON config patch inside "
+        "PARAM_BOUNDS is allowed; unknown or structural keys are rejected as unknown_parameter.\n"
+        "- Fallback/no-op: if metrics look healthy, uncertain, or no safe bounded change applies, "
+        'return empty deltas {"deltas": {}, "reason": "..."} (no-op).\n\n'
+        "Allowed parameters (bounds):\n"
+        f"{allowed_params}\n\n"
+        "Tracked freestyle metrics:\n"
+        f"  {', '.join(FREESTYLE_METRIC_KEYS)}\n"
+        "Tracked guard-eval metrics (fixed-seed eval vs frozen anchor):\n"
+        f"  {', '.join(GUARD_METRIC_KEYS)}, guard_episodes\n"
+        "Guard rollback rule: while pending evaluation after an edit, a relative drop > 15% "
+        "(configurable) in guard_winrate or guard_freestyle_score triggers auto-rollback; "
+        "missing/invalid/zero-episode guard rows are ignored.\n\n"
         f"Current config:\n{json.dumps(current_config, indent=2)}\n\n"
-        f"Recent metrics:\n{json.dumps(tail, indent=2)}\n"
+        f"Recent metrics table:\n{metrics_table}\n\n"
+        f"Recent metrics JSON:\n{json.dumps(tail, indent=2)}\n"
     )
 
 
@@ -675,6 +868,10 @@ def _append_log(log_path: Path, decision: SupervisorDecision) -> None:
         lines.append(f"- **Applied Deltas:** `{json.dumps(decision.applied_deltas)}`")
     if decision.rejected_deltas:
         lines.append(f"- **Rejected Deltas:** `{json.dumps(decision.rejected_deltas)}`")
+    if decision.guard_metrics:
+        lines.append(f"- **Guard Metrics:** `{json.dumps(decision.guard_metrics)}`")
+    if decision.guard_baseline:
+        lines.append(f"- **Guard Baseline:** `{json.dumps(decision.guard_baseline)}`")
     lines.append("")
     with open(log_path, "a", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
@@ -724,9 +921,17 @@ class Supervisor:
         latest = metrics_rows[-1]
         latest_update = int(latest.get("update", 0))
         latest_elo = float(latest["elo"]) if _is_finite_number(latest.get("elo")) else None
+        latest_guard_metrics = find_latest_guard_snapshot(metrics_rows)
+        pre_edit_guard_baseline = {
+            "guard_winrate": state.get("pre_edit_guard_winrate"),
+            "guard_freestyle_score": state.get("pre_edit_guard_freestyle_score"),
+        }
 
         should_rb, rb_reason, best_elo, best_update = check_rollback(
-            metrics_rows, state, rollback_elo_drop=self.cfg.rollback_elo_drop
+            metrics_rows,
+            state,
+            rollback_elo_drop=self.cfg.rollback_elo_drop,
+            rollback_guard_drop=self.cfg.rollback_guard_drop,
         )
         state["best_elo"] = best_elo
         state["best_update"] = best_update
@@ -749,6 +954,9 @@ class Supervisor:
                 state["pending_evaluation"] = False
                 state["prev_config"] = None
                 state["pre_edit_elo"] = None
+                state["pre_edit_guard_winrate"] = None
+                state["pre_edit_guard_freestyle_score"] = None
+                state["pre_edit_guard_metrics"] = {}
                 state["last_rollback_update"] = latest_update
                 state["last_edit_update"] = latest_update
                 state["last_seen_update"] = latest_update
@@ -766,6 +974,8 @@ class Supervisor:
                 rollback_reason=rb_reason,
                 reason=rb_reason,
                 resulting_config=restored_cfg,
+                guard_metrics=latest_guard_metrics,
+                guard_baseline=pre_edit_guard_baseline,
             )
             _append_log(self.cfg.log_path, dec)
             return dec
@@ -792,10 +1002,21 @@ class Supervisor:
         else:
             action = "noop"
 
+        guard_snapshot_for_edit = find_latest_guard_snapshot(metrics_rows)
+        edit_guard_baseline = {
+            "guard_winrate": guard_snapshot_for_edit.get("guard_winrate"),
+            "guard_freestyle_score": guard_snapshot_for_edit.get("guard_freestyle_score"),
+        }
+
         if not dry_run:
             if applied:
                 state["prev_config"] = copy.deepcopy(current_config)
                 state["pre_edit_elo"] = latest_elo
+                state["pre_edit_guard_winrate"] = guard_snapshot_for_edit.get("guard_winrate")
+                state["pre_edit_guard_freestyle_score"] = guard_snapshot_for_edit.get(
+                    "guard_freestyle_score"
+                )
+                state["pre_edit_guard_metrics"] = guard_snapshot_for_edit
                 state["last_edit_update"] = latest_update
                 state["pending_evaluation"] = True
                 atomic_write_json(self.cfg.config_path, new_cfg)
@@ -812,6 +1033,8 @@ class Supervisor:
             rejected_deltas=rejected,
             reason=reason,
             resulting_config=new_cfg if applied else current_config,
+            guard_metrics=latest_guard_metrics,
+            guard_baseline=edit_guard_baseline if applied else pre_edit_guard_baseline,
         )
         _append_log(self.cfg.log_path, dec)
         return dec
@@ -864,6 +1087,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=15.0,
         help="ELO drop threshold from best/pre-edit ELO triggering rollback (default: 15.0).",
     )
+    parser.add_argument(
+        "--rollback-guard-drop",
+        type=float,
+        default=0.15,
+        help="Relative guard metric drop (> fraction) triggering rollback (default: 0.15 = 15%%).",
+    )
     parser.add_argument("--api-base", default=None, help="OpenAI-compatible API base URL.")
     parser.add_argument("--api-key", default=None, help="API key for LLM endpoint.")
     parser.add_argument("--model", default=None, help="Model name for LLM endpoint.")
@@ -885,6 +1114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode=mode,
         cooldown_updates=args.cooldown_updates,
         rollback_elo_drop=args.rollback_elo_drop,
+        rollback_guard_drop=args.rollback_guard_drop,
         poll_seconds=args.poll_seconds,
         api_base=args.api_base,
         api_key=args.api_key,
