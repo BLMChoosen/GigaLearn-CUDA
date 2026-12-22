@@ -244,5 +244,6 @@ expected early), `nan_count=0`, `goals_per_min` max `1.126`, `touches_per_min` m
 
 **Tests / CI:** local CTest `4/4` (`TORCH=OFF`) and `6/6` (`TORCH=ON`), `pytest tests/python`
 `13/13`. Hosted Windows CI `build-core-no-torch` passes after adding the CUDA 13 `crt` + `nvvm`
-subpackages; hosted Linux CI (`nvidia/cuda:13.4.1-devel-ubuntu24.04`) compile-validates the full
-Linux preset with LibTorch `2.16.0+cu134` + NCCL `ON`.
+subpackages; hosted Linux CI (`nvidia/cuda:13.4.1-devel-ubuntu24.04`, job
+`build-linux-full`) compile-validates the full Linux preset with LibTorch `2.16.0+cu134` + NCCL
+`ON` (see the Actions run for the exact status of the latest commit).

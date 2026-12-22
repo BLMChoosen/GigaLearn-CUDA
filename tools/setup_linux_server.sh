@@ -69,8 +69,14 @@ if [[ "${SKIP_APT}" -eq 0 ]]; then
         build-essential git cmake ninja-build python3 python3-pip python3-venv \
         unzip wget pkg-config curl ca-certificates
     # NCCL is optional for single-GPU deployments; do not fail the script if apt lacks it.
-    if ! ${SUDO} apt-get install -y --no-install-recommends libnccl2 libnccl-dev; then
-        echo "WARNING: libnccl2/libnccl-dev unavailable; multi-GPU NCCL builds will need manual install." >&2
+    # Cloud CUDA images may already ship held libnccl packages, so only install when missing.
+    if ! dpkg -s libnccl-dev >/dev/null 2>&1 || ! dpkg -s libnccl2 >/dev/null 2>&1; then
+        ${SUDO} apt-get install -y --no-install-recommends software-properties-common >/dev/null 2>&1 || true
+        ${SUDO} add-apt-repository -y universe >/dev/null 2>&1 || true
+        ${SUDO} apt-get update
+        if ! ${SUDO} apt-get install -y --no-install-recommends libnccl2 libnccl-dev; then
+            echo "WARNING: libnccl2/libnccl-dev unavailable; multi-GPU NCCL builds will need manual install." >&2
+        fi
     fi
 fi
 

@@ -149,9 +149,13 @@ jobs:
         run: |
           apt-get install -y --no-install-recommends build-essential cmake ninja-build \
             python3 python3-venv python3-pip unzip pkg-config software-properties-common
-          add-apt-repository -y universe
-          apt-get update
-          apt-get install -y --no-install-recommends libnccl2 libnccl-dev
+          # nvidia/cuda devel images already ship held libnccl2/libnccl-dev; only install
+          # them from Ubuntu universe when missing.
+          if ! dpkg -s libnccl-dev >/dev/null 2>&1 || ! dpkg -s libnccl2 >/dev/null 2>&1; then
+            add-apt-repository -y universe
+            apt-get update
+            apt-get install -y --no-install-recommends libnccl2 libnccl-dev
+          fi
           python3 -m venv /opt/giga-venv
           /opt/giga-venv/bin/pip install --no-cache-dir nanobind numpy pytest
           echo "/opt/giga-venv/bin" >> "$GITHUB_PATH"

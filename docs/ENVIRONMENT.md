@@ -132,20 +132,23 @@ if ($LASTEXITCODE -ne 0) { throw "CTest (TORCH) failed" }
 
 ### CTest Targets
 
-The following three CTest targets verify runtime initialization, Phase 1 GPU simulation parity, and Phase 2 LibTorch PPO integration:
+The following CTest targets verify runtime initialization, Phase 1 GPU simulation parity, Phase 2 LibTorch PPO integration, and Phase 4 SSL harness plumbing (`4/4` under `TORCH=OFF`, `6/6` under `TORCH=ON`):
 
 | Test Target | Source | Preset Availability | Scope |
 | :--- | :--- | :--- | :--- |
 | **`gigalearn_cuda_smoke`** | `tests/test_smoke.cu` | `OFF` and `ON` | CUDA device probe, non-default `cudaStream_t`, live `SimContext(4, 2, stream)` step, and `torch_linked` state |
-| **`gigalearn_cuda_parity`** | `tests/test_parity.cu` | `OFF` and `ON` | `DefaultAction` masks, `DefaultObs` / `DefaultObsPadded` mirroring & boost-pad order, `GoalScore` / `NoTouch` / `Timeout` precedence, and fused `CommonRewards` / `ZeroSumReward` parity |
-| **`gigalearn_cuda_torch_test`** | `tests/test_torch_integration.cpp` | `ON` only | `TorchEnvView` stream identity and zero-copy `from_blob` `data_ptr()` equality, CUDA `GAE` vs CPU reference, `action_masks` zeroing invalid actions, `ModelSet` save/load round-trip, GPU `WelfordStat` / `BatchedWelfordStat` CPU parity, and end-to-end `Learner` smoke + `--resume` checks |
+| **`gigalearn_cuda_parity`** | `tests/test_parity.cu` | `OFF` and `ON` | `DefaultAction` masks, `DefaultObs` / `DefaultObsPadded` mirroring & boost-pad order, `GoalScore` / `NoTouch` / `Timeout` precedence, fused `CommonRewards` / `ZeroSumReward` parity, and CUDA Graph parity |
+| **`gigalearn_cuda_phase4`** | `tests/test_phase4.cu` | `OFF` and `ON` | Aerial curriculum mutators, weighted selection, `GLR1` replay setter, new rewards, config parser/clamp/hot-reload payload |
+| **`gigalearn_cuda_vis_test`** | `tests/test_vis_sender.cpp` | `OFF` and `ON` | Native C++ `RocketSimVisSender` UDP loopback JSON schema, pad order, quaternion orientation |
+| **`gigalearn_cuda_torch_test`** | `tests/test_torch_integration.cpp` | `ON` only | `TorchEnvView` stream identity and zero-copy `from_blob` `data_ptr()` equality, CUDA `GAE` vs CPU reference, `action_masks` zeroing invalid actions, `ModelSet` save/load round-trip, GPU `WelfordStat` / `BatchedWelfordStat` CPU parity, CUDA Graph/AMP/self-play ELO smoke, and end-to-end `Learner` smoke + `--resume` checks |
+| **`gigalearn_cuda_phase4_torch`** | `tests/test_phase4_torch.cpp` | `ON` only | Configurable network (`512` + LayerNorm), config hot-reload, and distributed no-op |
 
 ### Verified Smoke Test Outputs (`gigalearn_cuda_smoke`)
 
 `win-x64-ninja-release` (`GIGALEARN_ENABLE_TORCH=OFF`, `.\build\win-x64-ninja-release\gigalearn_cuda_smoke.exe`):
 
 ```text
-GigaLearn-CUDA v0.1.0
+GigaLearn-CUDA v1.1.0
   cuda_device_count : 1
   device_name       : NVIDIA GeForce RTX 5060
   compute_cap       : sm_120
@@ -158,7 +161,7 @@ GigaLearn-CUDA v0.1.0
 `win-x64-ninja-release-torch` (`GIGALEARN_ENABLE_TORCH=ON`, `.\build\win-x64-ninja-release-torch\gigalearn_cuda_smoke.exe`):
 
 ```text
-GigaLearn-CUDA v0.1.0
+GigaLearn-CUDA v1.1.0
   cuda_device_count : 1
   device_name       : NVIDIA GeForce RTX 5060
   compute_cap       : sm_120
