@@ -453,6 +453,27 @@ if(GIGALEARN_BUILD_TESTS)
             endif()
             gigalearn_copy_torch_dlls(gigalearn_cuda_phase4_torch)
             add_test(NAME gigalearn_cuda_phase4_torch COMMAND gigalearn_cuda_phase4_torch)
+
+            add_executable(gigalearn_cuda_phase5_torch
+                tests/test_phase5_torch.cpp
+            )
+            target_link_libraries(gigalearn_cuda_phase5_torch
+                PRIVATE
+                    GigaLearn::Torch
+            )
+            if(MSVC)
+                target_compile_options(gigalearn_cuda_phase5_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+                )
+            else()
+                target_compile_options(gigalearn_cuda_phase5_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                )
+            endif()
+            gigalearn_copy_torch_dlls(gigalearn_cuda_phase5_torch)
+            add_test(NAME gigalearn_cuda_phase5_torch COMMAND gigalearn_cuda_phase5_torch)
         endif()
     endif()
 endif()

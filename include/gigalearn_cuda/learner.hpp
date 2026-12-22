@@ -44,6 +44,8 @@ struct LearnerConfig {
     bool config_applied_on_init = false;
     int64_t initial_config_version = 1;
     int64_t log_interval_updates = 1;
+    int64_t freeze_policy_updates = 0;
+    GuardEvalConfig guard_eval{};
 };
 
 struct TrainSummary {
@@ -70,6 +72,11 @@ struct TrainSummary {
     float elo_rating = 1000.0f;
     float win_rate = -1.0f;
     bool has_elo = false;
+    bool has_guard = false;
+    float guard_winrate = 0.0f;
+    double guard_freestyle_score = 0.0;
+    uint32_t guard_episodes = 0;
+    bool guard_eval_ran = false; // true if a guard eval ran during this run() call
 };
 
 class Learner {
@@ -106,6 +113,15 @@ public:
     [[nodiscard]] int64_t total_touches() const noexcept { return total_touches_; }
     [[nodiscard]] int64_t total_goals() const noexcept { return total_goals_; }
     [[nodiscard]] int64_t active_config_version() const noexcept { return active_config_version_; }
+    [[nodiscard]] int64_t policy_frozen_remaining() const noexcept {
+        return policy_frozen_remaining_;
+    }
+    [[nodiscard]] int64_t guard_updates_since_eval() const noexcept {
+        return guard_updates_since_eval_;
+    }
+    [[nodiscard]] int64_t guard_last_eval_update() const noexcept {
+        return guard_last_eval_update_;
+    }
 
 private:
     void apply_dynamic_config_runtime(const DynamicConfig& dyn, bool update_env_set);
@@ -137,6 +153,9 @@ private:
     int64_t env_steps_ = 0;
     int64_t total_touches_ = 0;
     int64_t total_goals_ = 0;
+    int64_t policy_frozen_remaining_ = 0;
+    int64_t guard_updates_since_eval_ = 0;
+    int64_t guard_last_eval_update_ = 0;
     double best_elo_ = -1e30;
     bool has_saved_best_ = false;
 };

@@ -1,6 +1,7 @@
 #include "gigalearn_cuda/config.hpp"
 #include "gigalearn_cuda/learner.hpp"
 
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <exception>
@@ -25,6 +26,12 @@ struct CliOptions {
     std::optional<int> epochs;
 
     std::optional<double> lr;
+    std::optional<double> policy_lr;
+    std::optional<double> critic_lr;
+    std::optional<double> shared_head_lr;
+    std::optional<double> lr_final;
+    std::optional<std::string> lr_schedule;
+    std::optional<int64_t> freeze_policy_updates;
     std::filesystem::path save_dir;
     std::filesystem::path resume_dir;
     std::optional<std::filesystem::path> config_file;
@@ -42,6 +49,9 @@ struct CliOptions {
 
     std::optional<int64_t> hidden_dim;
     std::optional<int64_t> layers;
+    std::optional<std::vector<int64_t>> hidden_dims;
+    std::optional<std::vector<int64_t>> critic_dims;
+    bool residual = false;
     std::string activation = "tanh";
     std::string optim = "adam";
     std::optional<bool> add_layer_norm;
@@ -65,6 +75,13 @@ struct CliOptions {
     int64_t elo_interval = 16;
     uint32_t elo_envs = 64;
     int64_t elo_steps = 128;
+
+    bool guard_eval = false;
+    int64_t guard_interval = 50;
+    uint32_t guard_episodes = 100;
+    uint32_t guard_envs = 64;
+    float guard_step_timeout = 20.0f;
+    std::string guard_anchor = "initial";
 
     int32_t render_env = -1;
     std::string render_host = "127.0.0.1";
@@ -103,7 +120,13 @@ void print_help(const char* argv0) {
         << "  --total-steps <S>            Total agent steps (default: 4096 smoke, else 2097152)\n"
         << "  --minibatch-size <M>         Minibatch size (default: 512 smoke, else 16384)\n"
         << "  --epochs <E>                 PPO epochs per update (default: 2 smoke, else 3)\n"
-        << "  --lr <LR>                    Policy/critic learning rate (default: 3e-4)\n"
+        << "  --lr <LR>                    Base learning rate (default: 3e-4)\n"
+        << "  --lr-schedule <sched>        constant|linear|cosine (default: constant)\n"
+        << "  --lr-final <LR>              Final lr for linear/cosine schedules (default: base lr)\n"
+        << "  --policy-lr <LR>             Policy learning rate (default: base lr / config ppo.policy_lr)\n"
+        << "  --critic-lr <LR>             Critic learning rate (default: base lr / config ppo.critic_lr)\n"
+        << "  --shared-head-lr <LR>        Shared head learning rate (default: base lr / config)\n"
+        << "  --freeze-policy-updates <N>  Freeze policy (and shared head) optimizer steps for N updates (default: 0)\n"
         << "  --save <dir>                 Checkpoint output directory\n"
         << "  --resume <dir>               Checkpoint directory to resume from\n"
         << "  --save-interval <U>          Save checkpoint every U updates when --save is set (default: 50, 0=end only)\n"
@@ -119,7 +142,10 @@ void print_help(const char* argv0) {
         << "  --max-grad-norm <g>          Gradient norm clip threshold (default: 0.5)\n"
         << "  --hidden-dim <H>             Hidden layer width (default: 256)\n"
         << "  --layers, --num-layers <L>   Hidden layers per network (default: 2)\n"
-        << "  --activation <act>           relu|leaky_relu|tanh|sigmoid (default: tanh)\n"
+        << "  --hidden-dims <d1,d2,...>    Explicit policy layer widths (overrides --hidden-dim/--layers)\n"
+        << "  --critic-dims <d1,d2,...>    Explicit critic layer widths (default: policy dims)\n"
+        << "  --residual                   Residual skip blocks on width-preserving hidden layers\n"
+        << "  --activation <act>           relu|leaky_relu|tanh|sigmoid|silu|gelu (default: tanh)\n"
         << "  --optim <opt>                adam|adamw (default: adam)\n"
         << "  --layer-norm                 Enable LayerNorm in hidden layers\n"
         << "  --no-layer-norm              Disable LayerNorm in hidden layers (default)\n"
@@ -140,6 +166,12 @@ void print_help(const char* argv0) {
         << "  --elo-interval <U>           Run ELO matches every U updates (default: 16)\n"
         << "  --elo-envs <N>               Parallel arenas for ELO evaluation (default: 64)\n"
         << "  --elo-steps <S>              Steps per ELO evaluation burst (default: 128)\n"
+        << "  --guard-eval                 Enable deterministic fixed-seed guard evaluation vs a frozen anchor\n"
+        << "  --guard-interval <U>         Run guard evaluation every U updates (default: 50, >= 1)\n"
+        << "  --guard-episodes <N>         Episodes completed per guard evaluation (default: 100)\n"
+        << "  --guard-envs <N>             Isolated guard env count (default: 64; effective=min(envs,episodes))\n"
+        << "  --guard-step-timeout <sec>   Guard episode timeout in sim seconds (default: 20.0, finite > 0)\n"
+        << "  --guard-anchor <mode>        initial|best|checkpoint (default: initial; checkpoint snapshots on load)\n"
         << "  --render-env <idx>           Stream single env_idx via UDP to RocketSimVis (-1=off)\n"
         << "  --render-host <ip>           RocketSimVis UDP target host (default: 127.0.0.1)\n"
         << "  --render-port <port>         RocketSimVis UDP target port (default: 9273)\n"
@@ -147,7 +179,8 @@ void print_help(const char* argv0) {
         << "  --timeout-seconds <sec>      Episode timeout in sim seconds (default: 300.0)\n"
         << "  --no-touch-timeout <sec>     No-touch timeout in seconds (0=disabled, default: 0.0)\n"
         << "  --state-setter <mode>        kickoff|fuzzed|random|shot_striker|save_defense|aerial|\n"
-        << "                               air_dribble|double_tap|wall_play|replay|weighted\n"
+        << "                               air_dribble|double_tap|wall_play|replay|weighted|\n"
+        << "                               wall_air_dribble|backboard_double_tap|hood_flick_musty\n"
         << "  --replay-file <path>         GLR1 replay binary file for ReplayState/WeightedCurriculum\n"
         << "  --goal-weight <w>            Goal reward weight (default: 10.0)\n"
         << "  --touch-weight <w>           Touch reward weight (default: 1.0)\n"
@@ -207,6 +240,50 @@ float parse_f32(const std::string& val, std::string_view flag) {
     return static_cast<float>(parse_f64(val, flag));
 }
 
+std::vector<int64_t> parse_dims_list(const std::string& val, std::string_view flag) {
+    if (val.empty()) {
+        throw std::invalid_argument("Empty layer list for " + std::string(flag));
+    }
+    std::vector<int64_t> dims;
+    size_t start = 0;
+    while (true) {
+        const size_t comma = val.find(',', start);
+        const std::string raw = val.substr(
+            start,
+            (comma == std::string::npos) ? std::string::npos : (comma - start));
+        size_t b = 0;
+        size_t e = raw.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) {
+            ++b;
+        }
+        while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) {
+            --e;
+        }
+        const std::string token = raw.substr(b, e - b);
+        if (token.empty()) {
+            throw std::invalid_argument(
+                "Malformed layer list for " + std::string(flag) + ": '" + val + "'");
+        }
+        int64_t dim = 0;
+        try {
+            dim = parse_i64(token, flag);
+        } catch (const std::exception&) {
+            throw std::invalid_argument(
+                "Malformed layer list for " + std::string(flag) + ": '" + val + "'");
+        }
+        if (dim <= 0) {
+            throw std::invalid_argument(
+                "Invalid width for " + std::string(flag) + ": widths must be > 0");
+        }
+        dims.push_back(dim);
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return dims;
+}
+
 std::optional<int> parse_optional_env_int(const char* name) {
     const char* raw = std::getenv(name);
     if (raw == nullptr || *raw == '\0') {
@@ -248,6 +325,22 @@ CliOptions parse_cli(int argc, char** argv) {
             opts.epochs = static_cast<int>(v);
         } else if (arg == "--lr") {
             opts.lr = parse_f64(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--lr-schedule") {
+            opts.lr_schedule = next_arg(i, argc, argv, arg);
+        } else if (arg == "--lr-final") {
+            opts.lr_final = parse_f64(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--policy-lr") {
+            opts.policy_lr = parse_f64(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--critic-lr") {
+            opts.critic_lr = parse_f64(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--shared-head-lr") {
+            opts.shared_head_lr = parse_f64(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--freeze-policy-updates") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 0) {
+                throw std::invalid_argument("--freeze-policy-updates must be >= 0");
+            }
+            opts.freeze_policy_updates = v;
         } else if (arg == "--save") {
             opts.save_dir = next_arg(i, argc, argv, arg);
             if (opts.save_dir.empty()) {
@@ -296,6 +389,12 @@ CliOptions parse_cli(int argc, char** argv) {
             opts.hidden_dim = parse_i64(next_arg(i, argc, argv, arg), arg);
         } else if (arg == "--layers" || arg == "--num-layers") {
             opts.layers = parse_i64(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--hidden-dims") {
+            opts.hidden_dims = parse_dims_list(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--critic-dims") {
+            opts.critic_dims = parse_dims_list(next_arg(i, argc, argv, arg), arg);
+        } else if (arg == "--residual") {
+            opts.residual = true;
         } else if (arg == "--activation") {
             opts.activation = next_arg(i, argc, argv, arg);
         } else if (arg == "--optim") {
@@ -369,6 +468,40 @@ CliOptions parse_cli(int argc, char** argv) {
                 throw std::invalid_argument("--elo-steps must be >= 1");
             }
             opts.elo_steps = v;
+        } else if (arg == "--guard-eval") {
+            opts.guard_eval = true;
+        } else if (arg == "--guard-interval") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1) {
+                throw std::invalid_argument("--guard-interval must be >= 1");
+            }
+            opts.guard_interval = v;
+        } else if (arg == "--guard-episodes") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1) {
+                throw std::invalid_argument("--guard-episodes must be >= 1");
+            }
+            opts.guard_episodes = static_cast<uint32_t>(v);
+        } else if (arg == "--guard-envs") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1) {
+                throw std::invalid_argument("--guard-envs must be >= 1");
+            }
+            opts.guard_envs = static_cast<uint32_t>(v);
+        } else if (arg == "--guard-step-timeout") {
+            const float v = parse_f32(next_arg(i, argc, argv, arg), arg);
+            if (!std::isfinite(v) || v <= 0.0f) {
+                throw std::invalid_argument("--guard-step-timeout must be finite and > 0");
+            }
+            opts.guard_step_timeout = v;
+        } else if (arg == "--guard-anchor") {
+            const std::string v = next_arg(i, argc, argv, arg);
+            if (v != "checkpoint" && v != "initial" && v != "best") {
+                throw std::invalid_argument(
+                    "Invalid --guard-anchor '" + v +
+                    "'. Expected: checkpoint, initial, best");
+            }
+            opts.guard_anchor = v;
         } else if (arg == "--render-env") {
             const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
             if (v < -1) {
@@ -479,9 +612,15 @@ gigalearn_cuda::ModelActivationType parse_activation(std::string_view act) {
     if (act == "sigmoid") {
         return gigalearn_cuda::ModelActivationType::Sigmoid;
     }
+    if (act == "silu") {
+        return gigalearn_cuda::ModelActivationType::SiLU;
+    }
+    if (act == "gelu") {
+        return gigalearn_cuda::ModelActivationType::GELU;
+    }
     throw std::invalid_argument(
         "Invalid --activation '" + std::string(act) +
-        "'. Expected: relu, leaky_relu, tanh, sigmoid");
+        "'. Expected: relu, leaky_relu, tanh, sigmoid, silu, gelu");
 }
 
 gigalearn_cuda::ModelOptimType parse_optim(std::string_view opt) {
@@ -523,6 +662,15 @@ gigalearn_cuda::StateSetterMode parse_state_setter(std::string_view mode) {
     if (mode == "wall_play") {
         return gigalearn_cuda::StateSetterMode::WallPlayState;
     }
+    if (mode == "wall_air_dribble") {
+        return gigalearn_cuda::StateSetterMode::WallAirDribbleState;
+    }
+    if (mode == "backboard_double_tap") {
+        return gigalearn_cuda::StateSetterMode::BackboardDoubleTapState;
+    }
+    if (mode == "hood_flick_musty") {
+        return gigalearn_cuda::StateSetterMode::HoodFlickMustyState;
+    }
     if (mode == "replay") {
         return gigalearn_cuda::StateSetterMode::ReplayState;
     }
@@ -532,7 +680,8 @@ gigalearn_cuda::StateSetterMode parse_state_setter(std::string_view mode) {
     throw std::invalid_argument(
         "Invalid --state-setter '" + std::string(mode) +
         "'. Expected: kickoff, fuzzed, random, shot_striker, save_defense, aerial, "
-        "air_dribble, double_tap, wall_play, replay, weighted");
+        "air_dribble, double_tap, wall_play, replay, weighted, wall_air_dribble, "
+        "backboard_double_tap, hood_flick_musty");
 }
 
 gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
@@ -570,12 +719,52 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
             ? *dyn_cfg->structural.layer_norm
             : false);
 
-    if (hidden_dim <= 0) {
-        throw std::invalid_argument("--hidden-dim must be > 0");
+    if (!opts.hidden_dims.has_value()) {
+        if (hidden_dim <= 0) {
+            throw std::invalid_argument("--hidden-dim must be > 0");
+        }
+        if (layers <= 0) {
+            throw std::invalid_argument("--layers / --num-layers must be > 0");
+        }
     }
-    if (layers <= 0) {
-        throw std::invalid_argument("--layers / --num-layers must be > 0");
+
+    std::vector<int64_t> policy_layer_sizes;
+    if (opts.hidden_dims.has_value()) {
+        policy_layer_sizes = *opts.hidden_dims;
+    } else {
+        policy_layer_sizes.assign(static_cast<size_t>(layers), hidden_dim);
     }
+    std::vector<int64_t> critic_layer_sizes = opts.critic_dims.has_value()
+        ? *opts.critic_dims
+        : policy_layer_sizes;
+
+    const double base_lr = opts.lr.value_or(dyn_cfg ? dyn_cfg->ppo.lr : 3e-4);
+    auto resolve_optional_lr = [&](const std::optional<double>& cli_value, double dyn_value) {
+        if (cli_value.has_value()) {
+            return *cli_value;
+        }
+        if (dyn_value >= 0.0) {
+            return dyn_value;
+        }
+        return base_lr;
+    };
+    const double policy_lr = resolve_optional_lr(
+        opts.policy_lr, dyn_cfg ? dyn_cfg->ppo.policy_lr : -1.0);
+    const double critic_lr = resolve_optional_lr(
+        opts.critic_lr, dyn_cfg ? dyn_cfg->ppo.critic_lr : -1.0);
+    const double shared_head_lr = resolve_optional_lr(
+        opts.shared_head_lr, dyn_cfg ? dyn_cfg->ppo.shared_head_lr : -1.0);
+    const double lr_final = opts.lr_final.value_or(base_lr);
+    auto require_valid_lr = [](double value, const char* name) {
+        if (!std::isfinite(value) || value < 0.0) {
+            throw std::invalid_argument(std::string(name) + " must be finite and >= 0");
+        }
+    };
+    require_valid_lr(base_lr, "Base learning rate (--lr / ppo.lr)");
+    require_valid_lr(policy_lr, "Policy learning rate (--policy-lr / ppo.policy_lr)");
+    require_valid_lr(critic_lr, "Critic learning rate (--critic-lr / ppo.critic_lr)");
+    require_valid_lr(shared_head_lr, "Shared head learning rate (--shared-head-lr / ppo.shared_head_lr)");
+    require_valid_lr(lr_final, "--lr-final");
 
     const int rank = opts.rank.value_or(parse_optional_env_int("RANK").value_or(0));
     const int world_size = opts.world_size.value_or(parse_optional_env_int("WORLD_SIZE").value_or(1));
@@ -623,6 +812,19 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
     cfg.policy_versions.skill.num_envs = opts.elo_envs;
     cfg.policy_versions.skill.eval_steps = opts.elo_steps;
 
+    cfg.guard_eval.enabled = opts.guard_eval;
+    cfg.guard_eval.interval_updates = opts.guard_interval;
+    cfg.guard_eval.episodes = opts.guard_episodes;
+    cfg.guard_eval.num_envs = opts.guard_envs;
+    cfg.guard_eval.step_timeout_seconds = opts.guard_step_timeout;
+    if (opts.guard_anchor == "checkpoint") {
+        cfg.guard_eval.anchor = gigalearn_cuda::GuardEvalConfig::Anchor::Checkpoint;
+    } else if (opts.guard_anchor == "best") {
+        cfg.guard_eval.anchor = gigalearn_cuda::GuardEvalConfig::Anchor::Best;
+    } else {
+        cfg.guard_eval.anchor = gigalearn_cuda::GuardEvalConfig::Anchor::Initial;
+    }
+
     cfg.render_env_idx = opts.render_env;
     cfg.render_config.host = opts.render_host;
     cfg.render_config.port = opts.render_port;
@@ -659,8 +861,13 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
     cfg.ppo.rollout_steps = rollout_steps;
     cfg.ppo.minibatch_size = opts.minibatch_size.value_or(default_mb);
     cfg.ppo.epochs = opts.epochs.value_or(default_epochs);
-    cfg.ppo.policy_lr = opts.lr.value_or(3e-4);
-    cfg.ppo.critic_lr = opts.lr.value_or(3e-4);
+    cfg.ppo.policy_lr = policy_lr;
+    cfg.ppo.critic_lr = critic_lr;
+    cfg.ppo.shared_head_lr = shared_head_lr;
+    cfg.ppo.lr_schedule = gigalearn_cuda::parse_lr_schedule(
+        opts.lr_schedule.value_or("constant"));
+    cfg.ppo.lr_final = lr_final;
+    cfg.freeze_policy_updates = opts.freeze_policy_updates.value_or(0);
     cfg.ppo.gamma = opts.gamma.value_or(0.99f);
     cfg.ppo.gae_lambda = opts.gae_lambda.value_or(0.95f);
     cfg.ppo.clip_coef = opts.clip_coef.value_or(0.2f);
@@ -679,8 +886,6 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
         gigalearn_cuda::apply_dynamic_config(
             *dyn_cfg, cfg.env_config.reward_config, cfg.env_config.terminal_config);
 
-        cfg.ppo.policy_lr = opts.lr.value_or(dyn_cfg->ppo.lr);
-        cfg.ppo.critic_lr = opts.lr.value_or(dyn_cfg->ppo.lr);
         cfg.ppo.ent_coef = opts.ent_coef.value_or(dyn_cfg->ppo.ent_coef);
         cfg.ppo.gamma = opts.gamma.value_or(dyn_cfg->ppo.gamma);
         cfg.ppo.gae_lambda = opts.gae_lambda.value_or(dyn_cfg->ppo.gae_lambda);
@@ -723,20 +928,21 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
 
     const auto act_type = parse_activation(opts.activation);
     const auto optim_type = parse_optim(opts.optim);
-    const std::vector<int64_t> layer_sizes(
-        static_cast<size_t>(layers), hidden_dim);
 
     gigalearn_cuda::PartialModelConfig net_cfg{};
-    net_cfg.layer_sizes = layer_sizes;
+    net_cfg.layer_sizes = policy_layer_sizes;
     net_cfg.activation_type = act_type;
     net_cfg.optim_type = optim_type;
     net_cfg.init_type = gigalearn_cuda::ModelInitType::Orthogonal;
     net_cfg.add_layer_norm = add_layer_norm;
     net_cfg.add_output_layer = true;
     net_cfg.adam_eps = 1e-5;
+    net_cfg.residual = opts.residual;
 
     cfg.ppo.policy = net_cfg;
-    cfg.ppo.critic = net_cfg;
+    gigalearn_cuda::PartialModelConfig critic_cfg = net_cfg;
+    critic_cfg.layer_sizes = critic_layer_sizes;
+    cfg.ppo.critic = critic_cfg;
     if (opts.shared_head) {
         cfg.ppo.shared_head = net_cfg;
         cfg.ppo.shared_head.add_output_layer = false;
@@ -779,6 +985,11 @@ int main(int argc, char** argv) {
                 } else {
                     std::cout << " | win_rate=n/a";
                 }
+            }
+            if (summary.has_guard) {
+                std::cout << " | guard_winrate=" << (summary.guard_winrate * 100.0f) << "%"
+                          << " | guard_freestyle=" << summary.guard_freestyle_score
+                          << " | guard_episodes=" << summary.guard_episodes;
             }
             std::cout << '\n';
         }

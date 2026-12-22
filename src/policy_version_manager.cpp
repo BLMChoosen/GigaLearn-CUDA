@@ -193,6 +193,50 @@ std::string format_mode_name(uint32_t cars_per_env) {
     return std::to_string(cars_per_env) + "v0";
 }
 
+void validate_guard_eval_config_impl(const GuardEvalConfig& cfg, uint32_t cars_per_env) {
+    if (!cfg.enabled) {
+        return;
+    }
+    if (cars_per_env < 2U || (cars_per_env % 2U) != 0U) {
+        throw std::invalid_argument(
+            "GuardEvalConfig requires even cars_per_env >= 2 (1v1/2v2/3v3)");
+    }
+    if (cfg.interval_updates < 1) {
+        throw std::invalid_argument(
+            "GuardEvalConfig::interval_updates must be >= 1");
+    }
+    if (cfg.episodes < 1U) {
+        throw std::invalid_argument("GuardEvalConfig::episodes must be >= 1");
+    }
+    if (cfg.num_envs < 1U) {
+        throw std::invalid_argument("GuardEvalConfig::num_envs must be >= 1");
+    }
+    if (!std::isfinite(cfg.step_timeout_seconds) || cfg.step_timeout_seconds <= 0.0f) {
+        throw std::invalid_argument(
+            "GuardEvalConfig::step_timeout_seconds must be finite and > 0");
+    }
+    auto check_weight = [](float w, const char* name) {
+        if (!std::isfinite(w) || w < 0.0f) {
+            throw std::invalid_argument(
+                std::string("GuardEvalConfig::") + name +
+                " must be finite and >= 0");
+        }
+    };
+    check_weight(cfg.freestyle_weight_air_dribble, "freestyle_weight_air_dribble");
+    check_weight(cfg.freestyle_weight_flip_reset, "freestyle_weight_flip_reset");
+    check_weight(cfg.freestyle_weight_double_tap, "freestyle_weight_double_tap");
+    check_weight(cfg.freestyle_weight_musty, "freestyle_weight_musty");
+    check_weight(cfg.freestyle_mechanical_goal_bonus, "freestyle_mechanical_goal_bonus");
+    switch (cfg.anchor) {
+    case GuardEvalConfig::Anchor::Initial:
+    case GuardEvalConfig::Anchor::Best:
+    case GuardEvalConfig::Anchor::Checkpoint:
+        break;
+    default:
+        throw std::invalid_argument("GuardEvalConfig::anchor has invalid value");
+    }
+}
+
 void validate_manager_config(
     const PolicyVersionConfig& cfg,
     const GpuEnvSetConfig& env_cfg)
@@ -240,6 +284,7 @@ void validate_manager_config(
             throw std::invalid_argument("SkillTrackerConfig::initial_rating must be finite");
         }
     }
+    validate_guard_eval_config_impl(cfg.guard_eval, env_cfg.cars_per_env);
 }
 
 struct ModelTrainStateGuard {
@@ -272,6 +317,10 @@ struct ModelTrainStateGuard {
 };
 
 } // namespace
+
+void validate_guard_eval_config(const GuardEvalConfig& cfg, uint32_t cars_per_env) {
+    validate_guard_eval_config_impl(cfg, cars_per_env);
+}
 
 float& SkillRating::get_rating(const std::string& mode, float default_rating) {
     auto [it, inserted] = data.emplace(mode, default_rating);
@@ -372,22 +421,32 @@ PolicyVersionManager::PolicyVersionManager(
 
 PolicyVersionManager::~PolicyVersionManager() noexcept {
     // ADR-003 strict teardown order:
-    // 1. Destroy all frozen PolicyVersion models and skill scratch tensors first.
+    // 1. Destroy all frozen PolicyVersion/guard-anchor models and scratch tensors first.
+    guard_actions_i32_.reset();
+    guard_norm_obs_.reset();
+    guard_cur_indices_.reset();
+    guard_anc_indices_.reset();
+    guard_anchor_models_.reset();
     versions_.clear();
     skill_actions_i32_.reset();
     skill_norm_obs_.reset();
     skill_new_goals_acc_.reset();
     skill_old_goals_acc_.reset();
 
-    // 2. Destroy TorchEnvView before draining stream and flushing allocator cache.
+    // 2. Destroy TorchEnvViews before draining streams and flushing allocator cache.
+    guard_env_view_.reset();
     skill_env_view_.reset();
 
-    // 3. Synchronize stream, empty LibTorch caching allocator, then destroy GpuEnvSet.
+    // 3. Synchronize streams, empty LibTorch caching allocator, then destroy GpuEnvSets.
+    if (guard_env_set_) {
+        (void)cudaStreamSynchronize(guard_env_set_->stream());
+    }
     if (skill_env_set_) {
         (void)cudaStreamSynchronize(skill_env_set_->stream());
-        c10::cuda::CUDACachingAllocator::emptyCache();
-        skill_env_set_.reset();
     }
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    guard_env_set_.reset();
+    skill_env_set_.reset();
 }
 
 std::unique_ptr<ModelSet> PolicyVersionManager::clone_policy_models(
@@ -941,6 +1000,384 @@ SkillMatchResult PolicyVersionManager::run_skill_matches(
 
     last_win_rate_ = result.win_rate;
     last_skill_result_ = result;
+    return result;
+}
+
+// ============================================================================
+// Guard evaluation (Phase 5A W4)
+// ============================================================================
+
+namespace {
+inline constexpr uint64_t kGuardEnvSeedXor = 0x5D5D5D5D9E3779B9ULL;
+inline constexpr uint64_t kGuardFixedSeedXor = 0xABCDEF0123456789ULL;
+inline constexpr uint32_t kGuardTicksPerSecond = 120U;
+} // namespace
+
+void PolicyVersionManager::init_or_update_guard_anchor(const ModelSet& source_models) {
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    if (!guard_anchor_models_) {
+        guard_anchor_models_ = clone_policy_models(source_models, device_);
+    } else {
+        copy_policy_weights(source_models, *guard_anchor_models_);
+    }
+    torch::NoGradGuard no_grad;
+    for (auto& param : guard_anchor_models_->all_parameters()) {
+        param.requires_grad_(false);
+    }
+    guard_anchor_models_->set_train(false);
+}
+
+void PolicyVersionManager::save_guard_anchor(const std::filesystem::path& folder) const {
+    if (!guard_anchor_models_) {
+        throw std::runtime_error(
+            "PolicyVersionManager::save_guard_anchor: no guard anchor initialized");
+    }
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    const std::filesystem::path anchor_dir = folder / "guard_anchor";
+    std::filesystem::create_directories(anchor_dir);
+    guard_anchor_models_->save(anchor_dir, /*save_optims=*/false);
+}
+
+bool PolicyVersionManager::load_guard_anchor(
+    const std::filesystem::path& folder,
+    const ModelSet& template_models)
+{
+    const std::filesystem::path anchor_dir = folder / "guard_anchor";
+    const std::filesystem::path policy_path = anchor_dir / "POLICY.pt";
+    std::error_code ec;
+    if (!std::filesystem::exists(policy_path, ec) ||
+        !std::filesystem::is_regular_file(policy_path, ec)) {
+        return false;
+    }
+
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    auto loaded = clone_policy_models(template_models, device_);
+    loaded->load(anchor_dir, /*allow_missing=*/false, /*load_optims=*/false);
+    {
+        torch::NoGradGuard no_grad;
+        for (auto& param : loaded->all_parameters()) {
+            param.requires_grad_(false);
+        }
+    }
+    loaded->set_train(false);
+    guard_anchor_models_ = std::move(loaded);
+    return true;
+}
+
+void PolicyVersionManager::ensure_guard_env_initialized() {
+    if (guard_env_set_) {
+        return;
+    }
+
+    const uint32_t effective_envs = std::max<uint32_t>(
+        1U, std::min(config_.guard_eval.num_envs, config_.guard_eval.episodes));
+
+    GpuEnvSetConfig guard_cfg = base_env_config_;
+    guard_cfg.num_envs = effective_envs;
+    guard_cfg.state_setter_mode = StateSetterMode::FuzzedKickoffState;
+    guard_cfg.terminal_config = TerminalConfig{};
+    guard_cfg.terminal_config.use_goal_score = true;
+    guard_cfg.terminal_config.terminate_on_oob = false;
+    guard_cfg.terminal_config.use_no_touch = false;
+    guard_cfg.terminal_config.use_timeout = true;
+    guard_cfg.terminal_config.timeout_seconds = config_.guard_eval.step_timeout_seconds;
+    guard_cfg.reward_config = RewardConfig{};
+    guard_cfg.seed = base_env_config_.seed ^ kGuardEnvSeedXor;
+    guard_cfg.device_id = device_.index();
+
+    guard_env_set_ = std::make_unique<GpuEnvSet>(guard_cfg);
+    guard_env_view_ = std::make_unique<TorchEnvView>(*guard_env_set_);
+
+    if (static_cast<int64_t>(guard_env_set_->obs_dim()) != obs_dim_) {
+        throw std::runtime_error(
+            "PolicyVersionManager: guard env obs_dim mismatch");
+    }
+
+    c10::cuda::CUDAStreamGuard stream_guard(guard_env_view_->cuda_stream());
+    const int64_t n_envs = static_cast<int64_t>(guard_env_set_->num_envs());
+    const int64_t c_per_env = static_cast<int64_t>(guard_env_set_->cars_per_env());
+    const int64_t total_cars = static_cast<int64_t>(guard_env_set_->total_cars());
+    if (c_per_env < 2 || (c_per_env % 2) != 0) {
+        throw std::runtime_error(
+            "PolicyVersionManager: guard env requires even cars_per_env >= 2");
+    }
+    const int64_t half_c = c_per_env / 2;
+
+    guard_actions_i32_ = torch::empty(
+        {total_cars},
+        torch::TensorOptions().dtype(torch::kInt32).device(device_));
+
+    std::vector<int64_t> cur_idx;
+    std::vector<int64_t> anc_idx;
+    cur_idx.reserve(static_cast<size_t>(total_cars / 2));
+    anc_idx.reserve(static_cast<size_t>(total_cars / 2));
+    for (int64_t e = 0; e < n_envs; ++e) {
+        const int64_t cur_team = e & 1;
+        for (int64_t k = 0; k < half_c; ++k) {
+            cur_idx.push_back(e * c_per_env + cur_team + 2 * k);
+            anc_idx.push_back(e * c_per_env + (1 - cur_team) + 2 * k);
+        }
+    }
+    const auto i64_cpu_opts = torch::TensorOptions().dtype(torch::kInt64);
+    guard_cur_indices_ = torch::from_blob(
+        cur_idx.data(),
+        {static_cast<int64_t>(cur_idx.size())},
+        i64_cpu_opts).to(device_).contiguous();
+    guard_anc_indices_ = torch::from_blob(
+        anc_idx.data(),
+        {static_cast<int64_t>(anc_idx.size())},
+        i64_cpu_opts).to(device_).contiguous();
+}
+
+GuardEvalResult PolicyVersionManager::run_guard_eval(
+    ModelSet& current_models,
+    const BatchedWelfordStat* obs_stat,
+    float policy_temperature,
+    float min_obs_std,
+    float max_obs_mean_range)
+{
+    GuardEvalResult result{};
+    if (!config_.guard_eval.enabled) {
+        return result;
+    }
+
+    if (!guard_anchor_models_) {
+        init_or_update_guard_anchor(current_models);
+    }
+
+    ensure_guard_env_initialized();
+
+    c10::cuda::CUDAStreamGuard stream_guard(guard_env_view_->cuda_stream());
+    torch::NoGradGuard no_grad;
+    ModelTrainStateGuard train_guard(current_models);
+
+    const cudaStream_t stream = guard_env_set_->stream();
+    const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+
+    const int64_t n_envs = static_cast<int64_t>(guard_env_set_->num_envs());
+    const int64_t c_per_env = static_cast<int64_t>(guard_env_set_->cars_per_env());
+    const int64_t total_cars = static_cast<int64_t>(guard_env_set_->total_cars());
+
+    if (obs_stat != nullptr && !guard_norm_obs_.defined()) {
+        guard_norm_obs_ = torch::empty({total_cars, obs_dim_}, f32_opts);
+    }
+
+    // Deterministic per-env episode quotas summing exactly to guard episodes.
+    const uint32_t total_episode_quota = config_.guard_eval.episodes;
+    std::vector<uint32_t> quota(static_cast<size_t>(n_envs), 0U);
+    const uint32_t base_quota =
+        total_episode_quota / static_cast<uint32_t>(n_envs);
+    const uint32_t remainder =
+        total_episode_quota % static_cast<uint32_t>(n_envs);
+    uint32_t max_quota = 0U;
+    for (size_t e = 0; e < quota.size(); ++e) {
+        quota[e] = base_quota + (static_cast<uint32_t>(e) < remainder ? 1U : 0U);
+        max_quota = std::max(max_quota, quota[e]);
+    }
+
+    const uint32_t tick_skip =
+        (base_env_config_.default_tick_skip > 0U)
+            ? base_env_config_.default_tick_skip
+            : guard_env_set_->default_tick_skip();
+    const uint64_t fixed_guard_seed =
+        static_cast<uint64_t>(base_env_config_.seed) ^ kGuardFixedSeedXor;
+
+    // Fixed deterministic initial states + reset sequence.
+    launch_init_rng(
+        guard_env_set_->rng_states(),
+        guard_env_set_->total_cars(),
+        fixed_guard_seed,
+        stream);
+    guard_env_set_->reset();
+    guard_env_set_->reset_mechanic_counters();
+
+    const int64_t steps_per_episode_cap = static_cast<int64_t>(std::ceil(
+        static_cast<double>(config_.guard_eval.step_timeout_seconds) *
+        static_cast<double>(kGuardTicksPerSecond) /
+        static_cast<double>(tick_skip))) + 1;
+    const int64_t max_steps =
+        static_cast<int64_t>(max_quota) * steps_per_episode_cap + 100;
+
+    std::vector<uint32_t> completed(static_cast<size_t>(n_envs), 0U);
+    std::vector<uint8_t> h_reset(static_cast<size_t>(n_envs), 0U);
+    std::vector<uint8_t> h_goal(static_cast<size_t>(n_envs), 0U);
+    std::vector<uint8_t> h_scoring(static_cast<size_t>(n_envs), 0U);
+    uint32_t wins = 0U;
+    uint32_t losses = 0U;
+    uint32_t draws = 0U;
+    uint32_t counted_episodes = 0U;
+    int64_t loop_steps = 0;
+
+    while (true) {
+        bool all_done = true;
+        for (size_t e = 0; e < completed.size(); ++e) {
+            if (completed[e] < quota[e]) {
+                all_done = false;
+                break;
+            }
+        }
+        if (all_done) {
+            break;
+        }
+        if (loop_steps >= max_steps) {
+            throw std::runtime_error(
+                "PolicyVersionManager::run_guard_eval: exceeded safety step cap (" +
+                std::to_string(max_steps) + " steps) without completing guard episodes");
+        }
+
+        torch::Tensor obs_3d;
+        if (obs_stat != nullptr) {
+            const torch::Tensor raw_obs = guard_env_view_->obs();
+            obs_stat->normalize_async(
+                raw_obs,
+                guard_norm_obs_,
+                min_obs_std,
+                max_obs_mean_range,
+                stream);
+            obs_3d = guard_norm_obs_.view({n_envs, c_per_env, obs_dim_});
+        } else {
+            obs_3d = guard_env_view_->obs_3d();
+        }
+
+        const torch::Tensor flat_obs =
+            obs_3d.reshape({total_cars, obs_dim_});
+        const torch::Tensor flat_masks =
+            guard_env_view_->action_masks().view({total_cars, num_actions_});
+
+        const torch::Tensor cur_obs =
+            flat_obs.index_select(0, guard_cur_indices_);
+        const torch::Tensor cur_masks =
+            flat_masks.index_select(0, guard_cur_indices_);
+        const torch::Tensor anc_obs =
+            flat_obs.index_select(0, guard_anc_indices_);
+        const torch::Tensor anc_masks =
+            flat_masks.index_select(0, guard_anc_indices_);
+
+        auto [cur_actions_i64, cur_lp] = infer_policy_actions(
+            current_models,
+            cur_obs,
+            cur_masks,
+            /*deterministic=*/true,
+            policy_temperature);
+        (void)cur_lp;
+        auto [anc_actions_i64, anc_lp] = infer_policy_actions(
+            *guard_anchor_models_,
+            anc_obs,
+            anc_masks,
+            /*deterministic=*/true,
+            policy_temperature);
+        (void)anc_lp;
+
+        const torch::Tensor cur_actions_i32 = cur_actions_i64.to(torch::kInt32);
+        const torch::Tensor anc_actions_i32 = anc_actions_i64.to(torch::kInt32);
+        guard_actions_i32_.index_copy_(0, guard_cur_indices_, cur_actions_i32);
+        guard_actions_i32_.index_copy_(0, guard_anc_indices_, anc_actions_i32);
+
+        guard_env_set_->step(
+            guard_actions_i32_.data_ptr<int32_t>(),
+            base_env_config_.default_tick_skip);
+
+        GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+            h_reset.data(),
+            guard_env_set_->reset_mask(),
+            static_cast<size_t>(n_envs) * sizeof(uint8_t),
+            cudaMemcpyDeviceToHost,
+            stream));
+        GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+            h_goal.data(),
+            guard_env_set_->is_goal(),
+            static_cast<size_t>(n_envs) * sizeof(uint8_t),
+            cudaMemcpyDeviceToHost,
+            stream));
+        GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+            h_scoring.data(),
+            guard_env_set_->scoring_team(),
+            static_cast<size_t>(n_envs) * sizeof(uint8_t),
+            cudaMemcpyDeviceToHost,
+            stream));
+        GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        for (size_t e = 0; e < completed.size(); ++e) {
+            if (completed[e] >= quota[e]) {
+                continue;
+            }
+            if (h_reset[e] == 0U) {
+                continue;
+            }
+            ++completed[e];
+            ++counted_episodes;
+            if (h_goal[e] != 0U) {
+                const uint8_t cur_team = static_cast<uint8_t>(e & 1U);
+                if ((h_scoring[e] & 1U) == cur_team) {
+                    ++wins;
+                } else {
+                    ++losses;
+                }
+            } else {
+                ++draws;
+            }
+        }
+
+        guard_env_set_->reset_masked(nullptr);
+        ++loop_steps;
+    }
+
+    MechanicEventCounters counters{};
+    guard_env_set_->read_mechanic_counters(counters);
+
+    const double sim_minutes = std::max(
+        static_cast<double>(loop_steps) *
+            static_cast<double>(n_envs) *
+            static_cast<double>(tick_skip) *
+            static_cast<double>(constants::DELTA_TIME) / 60.0,
+        1e-9);
+
+    result.ran = true;
+    result.episodes = counted_episodes;
+    result.wins = wins;
+    result.losses = losses;
+    result.draws = draws;
+    result.win_rate = (counted_episodes > 0U)
+        ? static_cast<float>(
+              (static_cast<double>(wins) + 0.5 * static_cast<double>(draws)) /
+              static_cast<double>(counted_episodes))
+        : 0.0f;
+    result.counters = counters;
+    result.air_dribble_per_min =
+        static_cast<double>(counters.air_dribble_events) / sim_minutes;
+    result.flip_reset_per_min =
+        static_cast<double>(counters.flip_reset_events) / sim_minutes;
+    result.double_tap_per_min =
+        static_cast<double>(counters.double_tap_events) / sim_minutes;
+    result.musty_per_min =
+        static_cast<double>(counters.musty_flick_events) / sim_minutes;
+    result.mechanical_goal_pct = (counters.total_goals > 0U)
+        ? 100.0 * static_cast<double>(counters.mechanical_goals) /
+              static_cast<double>(counters.total_goals)
+        : 0.0;
+
+    const auto& gcfg = config_.guard_eval;
+    const double sum_w =
+        static_cast<double>(gcfg.freestyle_weight_air_dribble) +
+        static_cast<double>(gcfg.freestyle_weight_flip_reset) +
+        static_cast<double>(gcfg.freestyle_weight_double_tap) +
+        static_cast<double>(gcfg.freestyle_weight_musty);
+    const double weighted_avg_rates = (sum_w > 0.0)
+        ? (static_cast<double>(gcfg.freestyle_weight_air_dribble) *
+               result.air_dribble_per_min +
+           static_cast<double>(gcfg.freestyle_weight_flip_reset) *
+               result.flip_reset_per_min +
+           static_cast<double>(gcfg.freestyle_weight_double_tap) *
+               result.double_tap_per_min +
+           static_cast<double>(gcfg.freestyle_weight_musty) *
+               result.musty_per_min) /
+              sum_w
+        : 0.0;
+    result.freestyle_score =
+        weighted_avg_rates +
+        static_cast<double>(gcfg.freestyle_mechanical_goal_bonus) *
+            (result.mechanical_goal_pct / 100.0);
+
     return result;
 }
 

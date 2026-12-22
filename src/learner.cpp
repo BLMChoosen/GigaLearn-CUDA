@@ -117,6 +117,10 @@ const char* activation_to_string(ModelActivationType type) {
         return "sigmoid";
     case ModelActivationType::Tanh:
         return "tanh";
+    case ModelActivationType::SiLU:
+        return "silu";
+    case ModelActivationType::GELU:
+        return "gelu";
     }
     return "unknown";
 }
@@ -206,6 +210,49 @@ public:
             throw std::runtime_error("Expected integer in TRAIN_STATE.json");
         }
         return std::stoll(std::string(sv_.substr(start, pos_ - start)));
+    }
+
+    double parse_double() {
+        skip_ws();
+        const size_t start = pos_;
+        if (pos_ < sv_.size() && (sv_[pos_] == '-' || sv_[pos_] == '+')) {
+            ++pos_;
+        }
+        bool has_digit = false;
+        while (pos_ < sv_.size() &&
+               std::isdigit(static_cast<unsigned char>(sv_[pos_]))) {
+            ++pos_;
+            has_digit = true;
+        }
+        if (pos_ < sv_.size() && sv_[pos_] == '.') {
+            ++pos_;
+            while (pos_ < sv_.size() &&
+                   std::isdigit(static_cast<unsigned char>(sv_[pos_]))) {
+                ++pos_;
+                has_digit = true;
+            }
+        }
+        if (has_digit && pos_ < sv_.size() &&
+            (sv_[pos_] == 'e' || sv_[pos_] == 'E')) {
+            const size_t exp_start = pos_;
+            ++pos_;
+            if (pos_ < sv_.size() && (sv_[pos_] == '-' || sv_[pos_] == '+')) {
+                ++pos_;
+            }
+            bool exp_digits = false;
+            while (pos_ < sv_.size() &&
+                   std::isdigit(static_cast<unsigned char>(sv_[pos_]))) {
+                ++pos_;
+                exp_digits = true;
+            }
+            if (!exp_digits) {
+                pos_ = exp_start;
+            }
+        }
+        if (!has_digit) {
+            throw std::runtime_error("Expected number in TRAIN_STATE.json");
+        }
+        return std::stod(std::string(sv_.substr(start, pos_ - start)));
     }
 
     bool parse_bool() {
@@ -309,6 +356,27 @@ struct TrainStateData {
     bool has_shared_head_layers = false;
     bool normalize_obs = false;
     bool normalize_rewards = false;
+
+    bool residual = false;
+    bool has_residual = false;
+    std::string lr_schedule = "constant";
+    bool has_lr_schedule = false;
+    double lr_final = -1.0;
+    bool has_lr_final = false;
+    double policy_lr = -1.0;
+    bool has_policy_lr = false;
+    double critic_lr = -1.0;
+    bool has_critic_lr = false;
+    double shared_head_lr = -1.0;
+    bool has_shared_head_lr = false;
+    int64_t freeze_policy_updates = 0;
+    bool has_freeze_policy_updates = false;
+    int64_t policy_frozen_remaining = 0;
+    bool has_policy_frozen_remaining = false;
+    int64_t guard_updates_since_eval = 0;
+    bool has_guard_updates_since_eval = false;
+    int64_t guard_last_eval_update = 0;
+    bool has_guard_last_eval_update = false;
 };
 
 TrainStateData parse_train_state_file(const std::filesystem::path& path) {
@@ -369,6 +437,36 @@ TrainStateData parse_train_state_file(const std::filesystem::path& path) {
                 state.normalize_obs = parser.parse_bool();
             } else if (key == "normalize_rewards") {
                 state.normalize_rewards = parser.parse_bool();
+            } else if (key == "residual") {
+                state.residual = parser.parse_bool();
+                state.has_residual = true;
+            } else if (key == "lr_schedule") {
+                state.lr_schedule = parser.parse_string();
+                state.has_lr_schedule = true;
+            } else if (key == "lr_final") {
+                state.lr_final = parser.parse_double();
+                state.has_lr_final = true;
+            } else if (key == "policy_lr") {
+                state.policy_lr = parser.parse_double();
+                state.has_policy_lr = true;
+            } else if (key == "critic_lr") {
+                state.critic_lr = parser.parse_double();
+                state.has_critic_lr = true;
+            } else if (key == "shared_head_lr") {
+                state.shared_head_lr = parser.parse_double();
+                state.has_shared_head_lr = true;
+            } else if (key == "freeze_policy_updates") {
+                state.freeze_policy_updates = parser.parse_int64();
+                state.has_freeze_policy_updates = true;
+            } else if (key == "policy_frozen_remaining") {
+                state.policy_frozen_remaining = parser.parse_int64();
+                state.has_policy_frozen_remaining = true;
+            } else if (key == "guard_updates_since_eval") {
+                state.guard_updates_since_eval = parser.parse_int64();
+                state.has_guard_updates_since_eval = true;
+            } else if (key == "guard_last_eval_update") {
+                state.guard_last_eval_update = parser.parse_int64();
+                state.has_guard_last_eval_update = true;
             } else {
                 parser.skip_value();
             }
@@ -390,7 +488,69 @@ TrainStateData parse_train_state_file(const std::filesystem::path& path) {
         throw std::runtime_error(
             "Checkpoint TRAIN_STATE.json missing required metadata fields: " + path.string());
     }
+    if ((state.has_freeze_policy_updates && state.freeze_policy_updates < 0) ||
+        (state.has_policy_frozen_remaining && state.policy_frozen_remaining < 0) ||
+        (state.has_guard_updates_since_eval && state.guard_updates_since_eval < 0) ||
+        (state.has_guard_last_eval_update && state.guard_last_eval_update < 0)) {
+        throw std::runtime_error(
+            "Checkpoint TRAIN_STATE.json has invalid negative freeze/guard metadata: " +
+            path.string());
+    }
     return state;
+}
+
+void validate_checkpoint_topology(
+    const TrainStateData& state,
+    const LearnerConfig& cfg,
+    const std::string& context)
+{
+    const int64_t req_hidden_dim = cfg.ppo.policy.layer_sizes.empty()
+        ? 0
+        : cfg.ppo.policy.layer_sizes.front();
+    const int64_t req_layers = static_cast<int64_t>(cfg.ppo.policy.layer_sizes.size());
+    if (state.hidden_dim != req_hidden_dim || state.layers != req_layers) {
+        throw std::runtime_error(
+            context + ": checkpoint policy topology mismatch: checkpoint has hidden_dim=" +
+            std::to_string(state.hidden_dim) + ", layers=" + std::to_string(state.layers) +
+            ", requested hidden_dim=" + std::to_string(req_hidden_dim) +
+            ", layers=" + std::to_string(req_layers));
+    }
+    if (!state.policy_layer_sizes.empty() &&
+        state.policy_layer_sizes != cfg.ppo.policy.layer_sizes) {
+        throw std::runtime_error(context + ": checkpoint policy_layer_sizes mismatch");
+    }
+    if (!state.critic_layer_sizes.empty() &&
+        state.critic_layer_sizes != cfg.ppo.critic.layer_sizes) {
+        throw std::runtime_error(context + ": checkpoint critic_layer_sizes mismatch");
+    }
+    const std::string req_activation = activation_to_string(cfg.ppo.policy.activation_type);
+    if (state.activation != req_activation) {
+        throw std::runtime_error(
+            context + ": checkpoint activation mismatch: checkpoint has '" +
+            state.activation + "', requested '" + req_activation + "'");
+    }
+    if (state.residual != cfg.ppo.policy.residual) {
+        throw std::runtime_error(
+            context + ": checkpoint residual mismatch: checkpoint has " +
+            std::string(state.residual ? "true" : "false") + ", requested " +
+            std::string(cfg.ppo.policy.residual ? "true" : "false"));
+    }
+    if (state.add_layer_norm != cfg.ppo.policy.add_layer_norm) {
+        throw std::runtime_error(context + ": checkpoint add_layer_norm mismatch");
+    }
+    const bool req_shared_head = cfg.ppo.shared_head.is_valid();
+    if (state.has_shared_head != req_shared_head ||
+        state.shared_head_layers != cfg.ppo.shared_head.layer_sizes) {
+        throw std::runtime_error(context + ": checkpoint shared_head topology mismatch");
+    }
+    if (state.has_lr_schedule) {
+        const std::string req_schedule = lr_schedule_name(cfg.ppo.lr_schedule);
+        if (state.lr_schedule != req_schedule) {
+            throw std::runtime_error(
+                context + ": checkpoint lr_schedule mismatch: checkpoint has '" +
+                state.lr_schedule + "', requested '" + req_schedule + "'");
+        }
+    }
 }
 
 std::string format_int_array(const std::vector<int64_t>& vals) {
@@ -443,6 +603,9 @@ DynamicConfig dynamic_config_from_learner_config(const LearnerConfig& cfg) {
     dyn.mutator_weights.double_tap = mw.weights[7];
     dyn.mutator_weights.wall_play = mw.weights[8];
     dyn.mutator_weights.replay = mw.weights[9];
+    dyn.mutator_weights.wall_air_dribble = mw.weights[10];
+    dyn.mutator_weights.backboard_double_tap = mw.weights[11];
+    dyn.mutator_weights.hood_flick_musty = mw.weights[12];
 
     const auto& rbw = cfg.env_config.replay_bucket_weights;
     dyn.replay_bucket_weights.ground = rbw.weights[0];
@@ -473,6 +636,11 @@ DynamicConfig dynamic_config_from_learner_config(const LearnerConfig& cfg) {
     dyn.reward_weights.opponent_scale = rc.touch.zero_sum.opponent_scale;
 
     dyn.ppo.lr = cfg.ppo.policy_lr;
+    dyn.ppo.policy_lr = cfg.ppo.policy_lr;
+    dyn.ppo.critic_lr = cfg.ppo.critic_lr;
+    dyn.ppo.shared_head_lr = cfg.ppo.shared_head_lr >= 0.0
+        ? cfg.ppo.shared_head_lr
+        : std::min(cfg.ppo.policy_lr, cfg.ppo.critic_lr);
     dyn.ppo.ent_coef = cfg.ppo.ent_coef;
     dyn.ppo.gamma = cfg.ppo.gamma;
     dyn.ppo.gae_lambda = cfg.ppo.gae_lambda;
@@ -567,6 +735,9 @@ Learner::Learner(LearnerConfig config)
     if (config_.total_steps <= 0) {
         throw std::invalid_argument("Learner: total_steps must be > 0");
     }
+    if (config_.freeze_policy_updates < 0) {
+        throw std::invalid_argument("Learner: freeze_policy_updates must be >= 0");
+    }
     if (config_.log_interval_updates <= 0) {
         throw std::invalid_argument("Learner: log_interval_updates must be > 0");
     }
@@ -590,6 +761,12 @@ Learner::Learner(LearnerConfig config)
     const int rank = distributed_.rank();
     const bool is_rank0 = (rank == 0);
 
+    if (config_.guard_eval.enabled) {
+        validate_guard_eval_config(config_.guard_eval, config_.env_config.cars_per_env);
+    }
+
+    policy_frozen_remaining_ = config_.freeze_policy_updates;
+
     config_.env_config.seed =
         config_.shared_seed + static_cast<uint64_t>(rank) * 1000ULL;
     config_.env_config.device_id = config_.device_id;
@@ -597,8 +774,11 @@ Learner::Learner(LearnerConfig config)
     if (!is_rank0) {
         config_.policy_versions.save_versions = false;
         config_.policy_versions.skill.enabled = false;
+        config_.policy_versions.guard_eval.enabled = false;
+        config_.guard_eval.enabled = false;
         config_.render_env_idx = -1;
     }
+    config_.policy_versions.guard_eval = config_.guard_eval;
 
     active_structural_.mode = config_.mode;
     active_structural_.num_envs = config_.env_config.num_envs;
@@ -636,7 +816,8 @@ Learner::Learner(LearnerConfig config)
     const bool use_policy_versions =
         config_.policy_versions.save_versions ||
         config_.policy_versions.train_against_old ||
-        config_.policy_versions.skill.enabled;
+        config_.policy_versions.skill.enabled ||
+        config_.guard_eval.enabled;
 
     if ((config_.policy_versions.train_against_old || config_.policy_versions.skill.enabled) &&
         (config_.env_config.cars_per_env < 2U || (config_.env_config.cars_per_env % 2U) != 0U))
@@ -697,6 +878,10 @@ Learner::Learner(LearnerConfig config)
             frozen_opponent_models_ = PolicyVersionManager::clone_policy_models(
                 ppo_->models(),
                 env_view_->device());
+        }
+        if (config_.guard_eval.enabled && config_.resume_path.empty()) {
+            // Fresh run: anchor all anchor modes to the initial policy snapshot.
+            policy_version_manager_->init_or_update_guard_anchor(ppo_->models());
         }
     }
 
@@ -789,6 +974,11 @@ void Learner::save_checkpoint(const std::filesystem::path& folder) const {
         }
     }
 
+    if (config_.guard_eval.enabled && policy_version_manager_ &&
+        policy_version_manager_->has_guard_anchor()) {
+        policy_version_manager_->save_guard_anchor(folder);
+    }
+
     const int64_t hidden_dim = config_.ppo.policy.layer_sizes.empty()
         ? 0
         : config_.ppo.policy.layer_sizes.front();
@@ -801,6 +991,14 @@ void Learner::save_checkpoint(const std::filesystem::path& folder) const {
             "Learner::save_checkpoint: failed to open " + state_path.string());
     }
 
+    const double saved_lr_final = config_.ppo.lr_final >= 0.0
+        ? config_.ppo.lr_final
+        : config_.ppo.policy_lr;
+    const double saved_shared_head_lr = config_.ppo.shared_head_lr >= 0.0
+        ? config_.ppo.shared_head_lr
+        : std::min(config_.ppo.policy_lr, config_.ppo.critic_lr);
+
+    ofs << std::setprecision(17);
     ofs << "{\n"
         << "  \"update\": " << current_update_ << ",\n"
         << "  \"global_steps\": " << global_steps_ << ",\n"
@@ -817,10 +1015,20 @@ void Learner::save_checkpoint(const std::filesystem::path& folder) const {
         << "  \"activation\": \"" << activation_to_string(config_.ppo.policy.activation_type) << "\",\n"
         << "  \"optim\": \"" << optim_to_string(config_.ppo.policy.optim_type) << "\",\n"
         << "  \"add_layer_norm\": " << (config_.ppo.policy.add_layer_norm ? "true" : "false") << ",\n"
+        << "  \"residual\": " << (config_.ppo.policy.residual ? "true" : "false") << ",\n"
         << "  \"has_shared_head\": " << (config_.ppo.shared_head.is_valid() ? "true" : "false") << ",\n"
         << "  \"shared_head_layers\": " << format_int_array(config_.ppo.shared_head.layer_sizes) << ",\n"
+        << "  \"lr_schedule\": \"" << lr_schedule_name(config_.ppo.lr_schedule) << "\",\n"
+        << "  \"lr_final\": " << saved_lr_final << ",\n"
+        << "  \"policy_lr\": " << config_.ppo.policy_lr << ",\n"
+        << "  \"critic_lr\": " << config_.ppo.critic_lr << ",\n"
+        << "  \"shared_head_lr\": " << saved_shared_head_lr << ",\n"
+        << "  \"freeze_policy_updates\": " << config_.freeze_policy_updates << ",\n"
+        << "  \"policy_frozen_remaining\": " << policy_frozen_remaining_ << ",\n"
         << "  \"normalize_obs\": " << (config_.normalize_obs ? "true" : "false") << ",\n"
-        << "  \"normalize_rewards\": " << (config_.normalize_rewards ? "true" : "false") << "\n"
+        << "  \"normalize_rewards\": " << (config_.normalize_rewards ? "true" : "false") << ",\n"
+        << "  \"guard_updates_since_eval\": " << guard_updates_since_eval_ << ",\n"
+        << "  \"guard_last_eval_update\": " << guard_last_eval_update_ << "\n"
         << "}\n";
 
     if (!ofs.good()) {
@@ -844,8 +1052,12 @@ void Learner::apply_dynamic_config_runtime(const DynamicConfig& dyn, bool update
         env_set_->set_terminal_config(config_.env_config.terminal_config);
     }
 
-    config_.ppo.policy_lr = dyn.ppo.lr;
-    config_.ppo.critic_lr = dyn.ppo.lr;
+    config_.ppo.policy_lr =
+        dyn.ppo.policy_lr >= 0.0 ? dyn.ppo.policy_lr : dyn.ppo.lr;
+    config_.ppo.critic_lr =
+        dyn.ppo.critic_lr >= 0.0 ? dyn.ppo.critic_lr : dyn.ppo.lr;
+    config_.ppo.shared_head_lr =
+        dyn.ppo.shared_head_lr >= 0.0 ? dyn.ppo.shared_head_lr : dyn.ppo.lr;
     config_.ppo.ent_coef = dyn.ppo.ent_coef;
     config_.ppo.gamma = dyn.ppo.gamma;
     config_.ppo.gae_lambda = dyn.ppo.gae_lambda;
@@ -1002,39 +1214,7 @@ void Learner::load_checkpoint(const std::filesystem::path& folder) {
             std::to_string(env_set_->num_actions()));
     }
 
-    const int64_t req_hidden_dim = config_.ppo.policy.layer_sizes.empty()
-        ? 0
-        : config_.ppo.policy.layer_sizes.front();
-    const int64_t req_layers = static_cast<int64_t>(config_.ppo.policy.layer_sizes.size());
-    if (state.hidden_dim != req_hidden_dim || state.layers != req_layers) {
-        throw std::runtime_error(
-            "Checkpoint policy topology mismatch: checkpoint has hidden_dim=" +
-            std::to_string(state.hidden_dim) + ", layers=" + std::to_string(state.layers) +
-            ", requested hidden_dim=" + std::to_string(req_hidden_dim) +
-            ", layers=" + std::to_string(req_layers));
-    }
-    if (!state.policy_layer_sizes.empty() &&
-        state.policy_layer_sizes != config_.ppo.policy.layer_sizes) {
-        throw std::runtime_error("Checkpoint policy_layer_sizes mismatch");
-    }
-    if (!state.critic_layer_sizes.empty() &&
-        state.critic_layer_sizes != config_.ppo.critic.layer_sizes) {
-        throw std::runtime_error("Checkpoint critic_layer_sizes mismatch");
-    }
-    const std::string req_activation = activation_to_string(config_.ppo.policy.activation_type);
-    if (state.activation != req_activation) {
-        throw std::runtime_error(
-            "Checkpoint activation mismatch: checkpoint has '" + state.activation +
-            "', requested '" + req_activation + "'");
-    }
-    if (state.add_layer_norm != config_.ppo.policy.add_layer_norm) {
-        throw std::runtime_error("Checkpoint add_layer_norm mismatch");
-    }
-    const bool req_shared_head = config_.ppo.shared_head.is_valid();
-    if (state.has_shared_head != req_shared_head ||
-        state.shared_head_layers != config_.ppo.shared_head.layer_sizes) {
-        throw std::runtime_error("Checkpoint shared_head topology mismatch");
-    }
+    validate_checkpoint_topology(state, config_, "Learner::load_checkpoint");
 
     const int64_t full_batch_size = buffer_->max_total_samples();
     const int64_t min_batch_size = config_.policy_versions.train_against_old
@@ -1055,6 +1235,14 @@ void Learner::load_checkpoint(const std::filesystem::path& folder) {
 
     c10::cuda::CUDAStreamGuard stream_guard(env_view_->cuda_stream());
     ppo_->load_from(folder);
+
+    if (policy_version_manager_ && config_.guard_eval.enabled) {
+        const bool loaded_anchor = policy_version_manager_->load_guard_anchor(folder, ppo_->models());
+        if (!loaded_anchor ||
+            config_.guard_eval.anchor == GuardEvalConfig::Anchor::Checkpoint) {
+            policy_version_manager_->init_or_update_guard_anchor(ppo_->models());
+        }
+    }
 
     if (obs_stat_) {
         const std::filesystem::path obs_stat_path = folder / "OBS_STAT.json";
@@ -1098,6 +1286,15 @@ void Learner::load_checkpoint(const std::filesystem::path& folder) {
     env_steps_ = state.env_steps;
     total_touches_ = state.total_touches;
     total_goals_ = state.total_goals;
+    policy_frozen_remaining_ = state.has_policy_frozen_remaining
+        ? state.policy_frozen_remaining
+        : config_.freeze_policy_updates;
+    guard_updates_since_eval_ = state.has_guard_updates_since_eval
+        ? state.guard_updates_since_eval
+        : 0;
+    guard_last_eval_update_ = state.has_guard_last_eval_update
+        ? state.guard_last_eval_update
+        : 0;
 }
 
 void Learner::rollback_to_checkpoint(const std::filesystem::path& folder) {
@@ -1109,25 +1306,25 @@ void Learner::rollback_to_checkpoint(const std::filesystem::path& folder) {
     const TrainStateData state = parse_train_state_file(folder / "TRAIN_STATE.json");
     if (state.mode != config_.mode ||
         state.obs_dim != static_cast<int64_t>(env_set_->obs_dim()) ||
-        state.num_actions != static_cast<int64_t>(env_set_->num_actions()) ||
-        state.add_layer_norm != config_.ppo.policy.add_layer_norm) {
+        state.num_actions != static_cast<int64_t>(env_set_->num_actions())) {
         throw std::runtime_error(
             "Learner::rollback_to_checkpoint: incompatible checkpoint topology at " +
             folder.string());
     }
-    if (!state.policy_layer_sizes.empty() &&
-        state.policy_layer_sizes != config_.ppo.policy.layer_sizes) {
-        throw std::runtime_error(
-            "Learner::rollback_to_checkpoint: policy_layer_sizes mismatch");
-    }
-    if (!state.critic_layer_sizes.empty() &&
-        state.critic_layer_sizes != config_.ppo.critic.layer_sizes) {
-        throw std::runtime_error(
-            "Learner::rollback_to_checkpoint: critic_layer_sizes mismatch");
-    }
+    validate_checkpoint_topology(state, config_, "Learner::rollback_to_checkpoint");
 
     c10::cuda::CUDAStreamGuard stream_guard(env_view_->cuda_stream());
     ppo_->load_from(folder);
+
+    if (policy_version_manager_ && config_.guard_eval.enabled) {
+        // Prefer the persisted anchor from the rollback checkpoint; fall back to the
+        // just-loaded policy if the anchor is missing (Checkpoint mode always refreshes).
+        const bool loaded_anchor = policy_version_manager_->load_guard_anchor(folder, ppo_->models());
+        if (!loaded_anchor ||
+            config_.guard_eval.anchor == GuardEvalConfig::Anchor::Checkpoint) {
+            policy_version_manager_->init_or_update_guard_anchor(ppo_->models());
+        }
+    }
 
     if (obs_stat_) {
         const std::filesystem::path obs_stat_path = folder / "OBS_STAT.json";
@@ -1140,6 +1337,14 @@ void Learner::rollback_to_checkpoint(const std::filesystem::path& folder) {
         if (std::filesystem::exists(ret_stat_path)) {
             return_stat_->load(ret_stat_path, env_set_->stream());
         }
+    }
+    if (config_.guard_eval.enabled) {
+        guard_updates_since_eval_ = state.has_guard_updates_since_eval
+            ? state.guard_updates_since_eval
+            : 0;
+        guard_last_eval_update_ = state.has_guard_last_eval_update
+            ? state.guard_last_eval_update
+            : 0;
     }
 }
 
@@ -1275,6 +1480,15 @@ TrainSummary Learner::run() {
 
     TrainSummary summary{};
     int64_t total_amp_overflow_skips = 0;
+    bool any_guard_eval = false;
+    GuardEvalResult last_guard_result{};
+    auto update_guard_anchor_for_best = [this]() {
+        if (config_.guard_eval.enabled &&
+            config_.guard_eval.anchor == GuardEvalConfig::Anchor::Best &&
+            policy_version_manager_) {
+            policy_version_manager_->init_or_update_guard_anchor(ppo_->models());
+        }
+    };
 
     const float effective_reward_clip =
         config_.normalize_rewards
@@ -1359,6 +1573,9 @@ TrainSummary Learner::run() {
         demos_acc.zero_();
         supersonic_acc.zero_();
         boost_sum_acc.zero_();
+
+        // Reset per-update mechanic detector aggregates outside CUDA Graph capture.
+        env_set_->reset_mechanic_counters();
 
         GIGALEARN_CUDA_CHECK(cudaEventRecord(rollout_start_ev.get(), stream));
 
@@ -1973,7 +2190,32 @@ TrainSummary Learner::run() {
             return_stat_->update_async(buffer_->raw_returns(), stream);
         }
 
+        // Per-update LR schedule (progress uses global_steps before this update).
+        const double lr_progress = std::clamp(
+            static_cast<double>(global_steps_) / static_cast<double>(config_.total_steps),
+            0.0,
+            1.0);
+        const double base_policy_lr = config_.ppo.policy_lr;
+        const double base_critic_lr = config_.ppo.critic_lr;
+        const double base_shared_head_lr = config_.ppo.shared_head_lr >= 0.0
+            ? config_.ppo.shared_head_lr
+            : std::min(base_policy_lr, base_critic_lr);
+        const double effective_policy_lr = base_policy_lr * lr_schedule_factor(
+            config_.ppo.lr_schedule, base_policy_lr, config_.ppo.lr_final, lr_progress);
+        const double effective_critic_lr = base_critic_lr * lr_schedule_factor(
+            config_.ppo.lr_schedule, base_critic_lr, config_.ppo.lr_final, lr_progress);
+        const double effective_shared_head_lr = base_shared_head_lr * lr_schedule_factor(
+            config_.ppo.lr_schedule, base_shared_head_lr, config_.ppo.lr_final, lr_progress);
+        ppo_->set_learning_rates(
+            effective_policy_lr,
+            effective_critic_lr,
+            effective_shared_head_lr);
+        ppo_->set_policy_frozen(policy_frozen_remaining_ > 0);
+
         const PPOMetrics ppo_metrics = ppo_->learn(*buffer_, &distributed_, stream);
+        if (policy_frozen_remaining_ > 0) {
+            --policy_frozen_remaining_;
+        }
 
         GIGALEARN_CUDA_CHECK(cudaEventRecord(update_end_ev.get(), stream));
         GIGALEARN_CUDA_CHECK(cudaEventSynchronize(update_end_ev.get()));
@@ -1981,6 +2223,39 @@ TrainSummary Learner::run() {
         if (config_.use_cuda_graph && obs_stat_) {
             obs_stat_->sync_count(stream, /*force=*/true);
         }
+
+        // Boundary-only D2H read of mechanic detector counters accumulated during rollout.
+        MechanicEventCounters mechanic_counters{};
+        env_set_->read_mechanic_counters(mechanic_counters);
+
+        if (config_.guard_eval.enabled) {
+            ++guard_updates_since_eval_;
+        }
+
+        GuardEvalResult guard_result{};
+        if (config_.guard_eval.enabled && is_rank0 && policy_version_manager_ &&
+            guard_updates_since_eval_ >= config_.guard_eval.interval_updates) {
+            guard_result = policy_version_manager_->run_guard_eval(
+                ppo_->models(),
+                obs_stat_.get(),
+                config_.ppo.policy_temperature,
+                config_.min_obs_std,
+                config_.max_obs_mean_range);
+            guard_updates_since_eval_ = 0;
+            guard_last_eval_update_ = update;
+            if (guard_result.ran) {
+                any_guard_eval = true;
+                last_guard_result = guard_result;
+            }
+        }
+        const bool guard_metrics_finite = !guard_result.ran ||
+            (std::isfinite(guard_result.win_rate) &&
+             std::isfinite(guard_result.air_dribble_per_min) &&
+             std::isfinite(guard_result.flip_reset_per_min) &&
+             std::isfinite(guard_result.double_tap_per_min) &&
+             std::isfinite(guard_result.musty_per_min) &&
+             std::isfinite(guard_result.mechanical_goal_pct) &&
+             std::isfinite(guard_result.freestyle_score));
 
         float rollout_ms = 0.0f;
         float update_total_ms = 0.0f;
@@ -2007,7 +2282,8 @@ TrainSummary Learner::run() {
         const float boost_sum = boost_sum_acc.item<float>();
 
         const int64_t total_nan_count =
-            ppo_metrics.nan_count + (!std::isfinite(mean_reward) ? 1 : 0);
+            ppo_metrics.nan_count + (!std::isfinite(mean_reward) ? 1 : 0) +
+            (!guard_metrics_finite ? 1 : 0);
 
         const double sps_env = static_cast<double>(active_batch_size) / rollout_sec;
         const double sps_train = static_cast<double>(active_batch_size) / total_sec;
@@ -2069,6 +2345,12 @@ TrainSummary Learner::run() {
         summary.amp_overflow_skips = total_amp_overflow_skips;
         summary.nan_count = total_nan_count;
         summary.active_config_version = active_config_version_;
+        summary.has_guard = guard_result.ran;
+        summary.guard_winrate = guard_result.ran ? guard_result.win_rate : 0.0f;
+        summary.guard_freestyle_score =
+            guard_result.ran ? guard_result.freestyle_score : 0.0;
+        summary.guard_episodes = guard_result.ran ? guard_result.episodes : 0U;
+        summary.guard_eval_ran = guard_result.ran;
         summary.has_elo = config_.policy_versions.skill.enabled;
         if (policy_version_manager_) {
             summary.elo_rating = summary.has_elo
@@ -2123,9 +2405,29 @@ TrainSummary Learner::run() {
         const double avg_boost =
             static_cast<double>(boost_sum) / car_steps;
 
+        const uint64_t air_dribble_events = mechanic_counters.air_dribble_events;
+        const uint64_t flip_reset_events = mechanic_counters.flip_reset_events;
+        const uint64_t double_tap_events = mechanic_counters.double_tap_events;
+        const uint64_t double_tap_goals = mechanic_counters.double_tap_goals;
+        const uint64_t musty_flick_events = mechanic_counters.musty_flick_events;
+        const uint64_t mechanical_goals = mechanic_counters.mechanical_goals;
+        const double mechanical_goal_pct = mechanic_counters.total_goals > 0U
+            ? 100.0 * static_cast<double>(mechanic_counters.mechanical_goals) /
+                  static_cast<double>(mechanic_counters.total_goals)
+            : 0.0;
+        const double air_time_pct = mechanic_counters.total_agent_steps > 0U
+            ? 100.0 * static_cast<double>(mechanic_counters.air_steps) /
+                  static_cast<double>(mechanic_counters.total_agent_steps)
+            : 0.0;
+        const double spin_without_touch_pct = mechanic_counters.total_agent_steps > 0U
+            ? 100.0 * static_cast<double>(mechanic_counters.spin_without_touch_steps) /
+                  static_cast<double>(mechanic_counters.total_agent_steps)
+            : 0.0;
+
         // Always emit and flush metrics.jsonl BEFORE throwing on total_nan_count > 0.
         if (is_rank0 && metrics_ofs.is_open() &&
-            ((update % config_.log_interval_updates == 0) || is_final_update || total_nan_count > 0)) {
+            ((update % config_.log_interval_updates == 0) || is_final_update ||
+             total_nan_count > 0 || guard_result.ran)) {
             metrics_ofs << std::setprecision(9)
                         << "{\"update\": " << current_update_
                         << ", \"total_steps\": " << global_steps_
@@ -2170,11 +2472,45 @@ TrainSummary Learner::run() {
             write_json_number_or_null(metrics_ofs, ppo_metrics.amp_scale);
             metrics_ofs << ", \"nan_count\": " << total_nan_count
                         << ", \"active_config_version\": " << active_config_version_
-                        << "}\n";
+                        << ", \"lr_policy\": ";
+            write_json_number_or_null(metrics_ofs, effective_policy_lr);
+            metrics_ofs << ", \"lr_critic\": ";
+            write_json_number_or_null(metrics_ofs, effective_critic_lr);
+            metrics_ofs << ", \"air_dribble_events\": " << air_dribble_events
+                        << ", \"flip_reset_events\": " << flip_reset_events
+                        << ", \"double_tap_events\": " << double_tap_events
+                        << ", \"double_tap_goals\": " << double_tap_goals
+                        << ", \"musty_flick_events\": " << musty_flick_events
+                        << ", \"mechanical_goals\": " << mechanical_goals
+                        << ", \"mechanical_goal_pct\": ";
+            write_json_number_or_null(metrics_ofs, mechanical_goal_pct);
+            metrics_ofs << ", \"air_time_pct\": ";
+            write_json_number_or_null(metrics_ofs, air_time_pct);
+            metrics_ofs << ", \"spin_without_touch_pct\": ";
+            write_json_number_or_null(metrics_ofs, spin_without_touch_pct);
+            if (guard_result.ran) {
+                metrics_ofs << ", \"guard_winrate\": ";
+                write_json_number_or_null(metrics_ofs, static_cast<double>(guard_result.win_rate));
+                metrics_ofs << ", \"guard_air_dribble_per_min\": ";
+                write_json_number_or_null(metrics_ofs, guard_result.air_dribble_per_min);
+                metrics_ofs << ", \"guard_flip_reset_per_min\": ";
+                write_json_number_or_null(metrics_ofs, guard_result.flip_reset_per_min);
+                metrics_ofs << ", \"guard_double_tap_per_min\": ";
+                write_json_number_or_null(metrics_ofs, guard_result.double_tap_per_min);
+                metrics_ofs << ", \"guard_musty_per_min\": ";
+                write_json_number_or_null(metrics_ofs, guard_result.musty_per_min);
+                metrics_ofs << ", \"guard_mechanical_goal_pct\": ";
+                write_json_number_or_null(metrics_ofs, guard_result.mechanical_goal_pct);
+                metrics_ofs << ", \"guard_freestyle_score\": ";
+                write_json_number_or_null(metrics_ofs, guard_result.freestyle_score);
+                metrics_ofs << ", \"guard_episodes\": " << guard_result.episodes;
+            }
+            metrics_ofs << "}\n";
             metrics_ofs.flush();
         }
 
-        if (is_rank0 && ((update % config_.log_interval_updates == 0) || is_final_update || total_nan_count > 0)) {
+        if (is_rank0 && ((update % config_.log_interval_updates == 0) || is_final_update ||
+                         total_nan_count > 0 || guard_result.ran)) {
             std::printf(
                 "update=%4lld/%lld | global_steps=%10lld | sps_env=%10.0f | sps_train=%10.0f | "
                 "mean_reward=%+.5f | touches=%5lld | goals=%4lld | "
@@ -2214,6 +2550,26 @@ TrainSummary Learner::run() {
                         skill_result.elo_rating);
                 }
             }
+            std::printf(
+                " | air_dribble=%llu flip_reset=%llu double_tap=%llu dt_goals=%llu "
+                "musty=%llu mech_goals=%llu mech_goal_pct=%.1f%% air_time_pct=%.1f%% "
+                "spin_no_touch_pct=%.1f%%",
+                static_cast<unsigned long long>(air_dribble_events),
+                static_cast<unsigned long long>(flip_reset_events),
+                static_cast<unsigned long long>(double_tap_events),
+                static_cast<unsigned long long>(double_tap_goals),
+                static_cast<unsigned long long>(musty_flick_events),
+                static_cast<unsigned long long>(mechanical_goals),
+                mechanical_goal_pct,
+                air_time_pct,
+                spin_without_touch_pct);
+            if (guard_result.ran) {
+                std::printf(
+                    " | guard_winrate=%.1f%% guard_freestyle=%.4f guard_eps=%u",
+                    static_cast<double>(guard_result.win_rate) * 100.0,
+                    guard_result.freestyle_score,
+                    guard_result.episodes);
+            }
             std::printf("\n");
             std::fflush(stdout);
         }
@@ -2231,6 +2587,7 @@ TrainSummary Learner::run() {
             if (periodic_due) {
                 save_checkpoint(config_.save_path);
                 if (!has_saved_best_ && !config_.policy_versions.skill.enabled) {
+                    update_guard_anchor_for_best();
                     save_checkpoint(config_.save_path / "best");
                     has_saved_best_ = true;
                 }
@@ -2238,6 +2595,7 @@ TrainSummary Learner::run() {
             if (skill_result.ran) {
                 if (!has_saved_best_ || static_cast<double>(skill_result.elo_rating) > best_elo_) {
                     best_elo_ = static_cast<double>(skill_result.elo_rating);
+                    update_guard_anchor_for_best();
                     save_checkpoint(config_.save_path / "best");
                     has_saved_best_ = true;
                 }
@@ -2248,9 +2606,18 @@ TrainSummary Learner::run() {
     if (is_rank0 && !config_.save_path.empty()) {
         save_checkpoint(config_.save_path);
         if (!has_saved_best_) {
+            update_guard_anchor_for_best();
             save_checkpoint(config_.save_path / "best");
             has_saved_best_ = true;
         }
+    }
+
+    if (any_guard_eval) {
+        summary.has_guard = true;
+        summary.guard_eval_ran = true;
+        summary.guard_winrate = last_guard_result.win_rate;
+        summary.guard_freestyle_score = last_guard_result.freestyle_score;
+        summary.guard_episodes = last_guard_result.episodes;
     }
 
     return summary;

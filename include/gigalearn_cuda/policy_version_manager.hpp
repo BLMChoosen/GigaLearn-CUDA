@@ -18,6 +18,79 @@
 
 namespace gigalearn_cuda {
 
+// Phase 5A W4: deterministic fixed-seed guard evaluation against a frozen anchor policy.
+//
+// Guard evaluation runs an isolated GpuEnvSet (never the training env) with a fixed seed
+// and fixed deterministic inference for both policies, so repeated evaluations with the
+// same weights produce identical results. Contract highlights:
+//  - Effective env count = min(num_envs, episodes); episode quotas per env sum to
+//    exactly `episodes` (base = episodes / effective_envs, remainder to the first envs).
+//  - Team assignment is balanced per env: env e's current-policy team is `e & 1`;
+//    the anchor policy controls the other team. Car slots within an env alternate teams
+//    by index parity (cars_per_env must be even, >= 2, i.e. 1v1/2v2/3v3).
+//  - Isolated env config: FuzzedKickoffState, goal-score terminals, timeout
+//    `step_timeout_seconds`, no OOB/no-touch terminal, default RewardConfig, seed
+//    `base_env_config.seed ^ 0x5D5D5D5D9E3779B9`.
+//  - Before every evaluation the isolated env RNG is re-seeded with
+//    `fixed_guard_seed = base_env_config.seed ^ 0xABCDEF0123456789` and `reset()` is
+//    called, giving identical initial states and reset sequences every evaluation.
+//  - Rates use simulated minutes = steps_executed * effective_envs * tick_skip *
+//    DELTA_TIME / 60 (>= 1e-9). Event counters are the isolated env's cumulative
+//    mechanic detector counters (events per simulated minute for air_dribble,
+//    flip_reset, double_tap, musty). Envs that finish their quota early keep stepping
+//    (their extra reset_mask events are not counted in win/loss/draw) until every
+//    quota completes; the denominator includes all executed env steps, so counters
+//    and sim_minutes describe the same executed simulation window.
+//  - win_rate = (wins + 0.5 * draws) / episodes (0 if episodes == 0). Losses recorded
+//    separately (opponent scored).
+//  - mechanical_goal_pct = 100 * mechanical_goals / total_goals (0 if no goals).
+//  - freestyle_score = weighted_avg_rates + bonus * (mechanical_goal_pct / 100), where
+//    weighted_avg_rates = (w_ad*air_dribble_per_min + w_fr*flip_reset_per_min +
+//    w_dt*double_tap_per_min + w_mf*musty_per_min) / sum_weights (0 if sum_weights <= 0).
+struct GuardEvalConfig {
+    bool enabled = false;
+    int64_t interval_updates = 50;
+    uint32_t episodes = 100;
+    uint32_t num_envs = 64;
+    float step_timeout_seconds = 20.0f;
+
+    enum class Anchor {
+        Initial,
+        Best,
+        Checkpoint
+    };
+    Anchor anchor = Anchor::Initial;
+
+    // Configurable guard_freestyle_score weights (defaults: equal weight 1 for each
+    // mechanic rate + mechanical-goal bonus coefficient).
+    float freestyle_weight_air_dribble = 1.0f;
+    float freestyle_weight_flip_reset = 1.0f;
+    float freestyle_weight_double_tap = 1.0f;
+    float freestyle_weight_musty = 1.0f;
+    float freestyle_mechanical_goal_bonus = 1.0f;
+};
+
+struct GuardEvalResult {
+    bool ran = false;
+    uint32_t episodes = 0;
+    uint32_t wins = 0;
+    uint32_t losses = 0;
+    uint32_t draws = 0;
+    float win_rate = 0.0f;
+    double air_dribble_per_min = 0.0;
+    double flip_reset_per_min = 0.0;
+    double double_tap_per_min = 0.0;
+    double musty_per_min = 0.0;
+    double mechanical_goal_pct = 0.0;
+    double freestyle_score = 0.0;
+    MechanicEventCounters counters{};
+};
+
+// Validates GuardEvalConfig when enabled (even cars_per_env >= 2, interval >= 1,
+// episodes >= 1, num_envs >= 1, finite step_timeout_seconds > 0, finite non-negative
+// freestyle weights).
+void validate_guard_eval_config(const GuardEvalConfig& cfg, uint32_t cars_per_env);
+
 struct SkillTrackerConfig {
     bool enabled = false;
     uint32_t num_envs = 64;
@@ -37,6 +110,7 @@ struct PolicyVersionConfig {
     float train_against_old_chance = 0.25f;
     std::filesystem::path versions_dir{};
     SkillTrackerConfig skill{};
+    GuardEvalConfig guard_eval{};
 };
 
 struct SkillRating {
@@ -140,6 +214,39 @@ public:
     [[nodiscard]] std::string ratings_to_json() const;
     void ratings_from_json(const std::string& json_str);
 
+    // --- Phase 5A W4 guard evaluation ---------------------------------------
+    // Copies shared_head (if present) + policy weights into a frozen guard anchor
+    // (in-place when the anchor already exists with matching topology, otherwise
+    // clones from source). Anchor models require no grads and stay in eval mode.
+    void init_or_update_guard_anchor(const ModelSet& source_models);
+    [[nodiscard]] bool has_guard_anchor() const noexcept {
+        return guard_anchor_models_ != nullptr;
+    }
+    [[nodiscard]] const ModelSet* guard_anchor_models() const noexcept {
+        return guard_anchor_models_.get();
+    }
+    [[nodiscard]] ModelSet* guard_anchor_models() noexcept {
+        return guard_anchor_models_.get();
+    }
+
+    // Saves anchor to `folder / "guard_anchor"` (POLICY.pt + optional SHARED_HEAD.pt,
+    // no optimizer states). Requires an initialized anchor.
+    void save_guard_anchor(const std::filesystem::path& folder) const;
+    // Loads anchor from `folder / "guard_anchor"` if POLICY.pt exists; builds the anchor
+    // from template_models topology and loads weights (frozen). Returns true if loaded.
+    bool load_guard_anchor(const std::filesystem::path& folder, const ModelSet& template_models);
+
+    // Runs deterministic guard evaluation: current policy vs frozen anchor on an
+    // isolated env. Returns ran=false without touching CUDA resources when guard eval
+    // is disabled. Initializes the anchor from current_models if missing. Restores
+    // current_models train/eval state and uses torch::NoGradGuard.
+    GuardEvalResult run_guard_eval(
+        ModelSet& current_models,
+        const BatchedWelfordStat* obs_stat = nullptr,
+        float policy_temperature = 1.0f,
+        float min_obs_std = 0.1f,
+        float max_obs_mean_range = 3.0f);
+
     [[nodiscard]] std::string mode_name() const;
     [[nodiscard]] float current_elo() const;
     [[nodiscard]] float current_elo(const std::string& mode) const;
@@ -161,6 +268,7 @@ public:
 private:
     void sort_and_prune_versions();
     void ensure_skill_env_initialized();
+    void ensure_guard_env_initialized();
 
     PolicyVersionConfig config_{};
     GpuEnvSetConfig base_env_config_{};
@@ -179,6 +287,15 @@ private:
     torch::Tensor skill_norm_obs_;
     torch::Tensor skill_new_goals_acc_;
     torch::Tensor skill_old_goals_acc_;
+
+    // Guard evaluation state (lazily initialized; destroyed before guard_env_set_).
+    std::unique_ptr<GpuEnvSet> guard_env_set_;
+    std::unique_ptr<TorchEnvView> guard_env_view_;
+    std::unique_ptr<ModelSet> guard_anchor_models_;
+    torch::Tensor guard_actions_i32_;
+    torch::Tensor guard_norm_obs_;
+    torch::Tensor guard_cur_indices_;
+    torch::Tensor guard_anc_indices_;
 
     SkillRating cur_ratings_{};
     SkillMatchResult last_skill_result_{};
