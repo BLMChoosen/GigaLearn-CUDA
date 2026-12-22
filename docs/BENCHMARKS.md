@@ -439,3 +439,174 @@ Notes for filling the L40S columns after the server run:
 - Keep numbers parsed from actual outputs (`manifest.json`, `id_ckpt/metrics.json`, `report.json`,
   `eval_sim.json`, `/usr/bin/time -v` or equivalent) and compare measured bytes/replay against the
   derived formulas so the runbook disk table is calibrated.
+
+---
+
+## Phase 5C — Stage 2/3 (in progress)
+
+> **Status (2026-12-22):** Local **Gate 5C-1 (RTX 5060)** benchmark and Stage 2 smoke
+> measurements below are filled from actual command output (no values are fabricated). The build is
+> the Phase 5C working tree on commit `b1bde0742caa55e7c98aaa0ebd742a6ae2b791b4` (Phase 5B) plus
+> uncommitted Phase 5C changes. **Real Ada 4000 Stage 2 (Gate 5C-2)** and **L40S Stage 3
+> (Gate 5C-3)** columns remain `PENDING` (they depend on Phase 5B Gates 5B-1/5B-2 and server
+> execution; see [`PHASE5C_RUNBOOK.md`](PHASE5C_RUNBOOK.md)).
+
+### Local RTX 5060 benchmark regression (1v1 / 2v2, eager & `--cuda-graph`)
+
+Methodology: `--num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --seed 42`; 5
+alternating rounds per configuration (round-robin order `1v1 eager -> 1v1 graph -> 2v2 eager ->
+2v2 graph`) on the same workstation session; the table reports the **median of the 5 runs**; raw
+log `build/phase5c_smoke/bench_runs.log`. `gigalearn_cuda_bench` uses the default `RewardConfig`,
+where all Phase 5C `reward_weights`/`penalty_weights` are `0.0` (new-term fast path; Phase 5A
+detectors remain always-on). Acceptance target: `<= 5%` detector/reward-event regression vs the
+documented Phase 5A medians.
+
+```powershell
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 1 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 1 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --cuda-graph
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 2 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 2 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --cuda-graph
+```
+
+| Mode | Config | Baseline (Phase 5A) env/s | Phase 5C eager env/s | Phase 5C `--cuda-graph` env/s | Delta vs baseline | Agent/s / ticks/s | Notes |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `1v1` | Eager | `3,011,108` | `4,472,346` | n/a | **`+48.53%`** | `8,944,692` / `35,778,769` | `0.9159 ms/step` (`0.4579 s` median); 5-run range `4,470,311–4,483,374` env/s |
+| `1v1` | `--cuda-graph` | `3,639,317` | n/a | `5,371,033` | **`+47.58%`** | `10,742,065` / `42,968,261` | `0.7626 ms/step` (`0.3813 s` median); 5-run range `5,354,748–5,374,507` env/s |
+| `2v2` | Eager | `1,463,154` | `2,147,322` | n/a | **`+46.76%`** | `8,589,288` / `17,178,576` | `1.9075 ms/step` (`0.9537 s` median); 5-run range `2,144,938–2,151,124` env/s |
+| `2v2` | `--cuda-graph` | `1,671,757` | n/a | `2,467,240` | **`+47.64%`** | `9,872,870` / `19,745,740` | `1.6595 ms/step` (`0.8297 s` median); 5-run range `2,464,892–2,470,240` env/s |
+
+- **Delta interpretation (honest, no control build):** all four configurations measured ~`+47–49%`
+  **above** the documented Phase 5A medians, i.e. no `>5%` regression. Because the Phase 5A column
+  was measured in an earlier session and **no same-session Phase 5A control build was run** (no
+  clean rebuild/checkout during Gate 5C-1), this positive delta cannot be attributed to Phase 5C
+  code; it reflects a different session/GPU-load state. Against the historical `v1.0.0` Phase 3
+  table above (`4,652,508` / `5,569,308` / `2,243,602` / `2,572,706` env/s), the current medians
+  are `-3.87%` / `-3.56%` / `-4.29%` / `-4.06%` (within `<=5%`).
+- **GPU clock/load observed during timed runs:** `2767 MHz` SM (`3090 MHz` max), `13801–14001 MHz`
+  memory (`14001 MHz` max), `51–59 W`, `48–52 °C` (`nvidia-smi` sampled before/after each run; the
+  first run started from idle `532 MHz` and boosted to `2767 MHz` during warmup). Clock/load
+  alone does not explain the large positive delta vs the older Phase 5A table; no counterfactual
+  baseline measurement was invented.
+
+Environment:
+
+| Field | Value |
+| :--- | :--- |
+| Date / commit / run label | `2026-12-22`, local Gate 5C-1 (`build/phase5c_smoke/`); working tree on `b1bde0742caa55e7c98aaa0ebd742a6ae2b791b4` (Phase 5B commit) + uncommitted Phase 5C changes |
+| GPU / driver / CUDA Toolkit / LibTorch | NVIDIA GeForce RTX 5060 (`8151 MiB`, `sm_120`), driver `621.24`; CUDA Toolkit `13.4` (`V13.4.92`, `nvcc`); LibTorch `2.16.0+cu134` at `C:/libtorch-cu134` (CMakeCache: `GIGALEARN_ENABLE_TORCH=ON`, `Torch_DIR=C:/libtorch-cu134/share/cmake/Torch`); Python `3.14.7`, NumPy `2.5.3`, pytest `9.1.1`, Python `torch 2.14.1+cpu` (offline tools only) |
+| CPU / RAM / Windows or Linux build preset | AMD Ryzen 5 5500 (6C/12T), `16,645,428 KB` visible RAM; Windows 11 Pro `10.0.26200`; presets `win-x64-ninja-release` (`GIGALEARN_ENABLE_TORCH=OFF`) and `win-x64-ninja-release-torch` (`ON`); CMake `4.4.3`, Ninja `1.13.2`, MSVC `14.51.36231` / VS Build Tools `18.9.2` |
+| Baseline commit used for side-by-side comparison | None run this session; deltas are against the documented Phase 5A medians and historical `v1.0.0` table above (no control build executed) |
+
+### Local Stage 2 smoke (BC `.npz` + new rewards + pool + guard/supervisor)
+
+Methodology: follow [`PHASE5C_RUNBOOK.md`](PHASE5C_RUNBOOK.md) §2 — local RTX 5060 `TORCH=ON`
+smoke warm-starting from the Phase 5B local BC fixture (`build/phase5b_smoke/bc/policy.npz`,
+topology `[64,64]`, `silu`, LayerNorm, residual) with the 2-entry fixture pool manifest, new
+mechanical rewards/penalty active, guard eval and supervisor dry-run/rule with
+`--reward-hack-guard`. Record parsed values only; for production topology `[1024,1024,512,512]`
+record the BC fixture path/metadata separately. All numbers below were parsed from actual artifacts
+under `build/phase5c_smoke/` (gitignored, untracked: `metrics.jsonl`, `metrics_resume.jsonl`,
+`metrics_pool_pt.jsonl`, `eval_bc.json`, `train.log`, `train.err.log`, `decision_log.md`,
+`ckpt/POOL_STATE.json`, `ckpt/rollback_state.json`, shell stopwatch) unless explicitly marked as an
+estimate/`PENDING`.
+
+**Fixture and command details actually used**
+
+- **BC bundle:** copied `build/phase5b_smoke/bc/policy.npz` -> `build/phase5c_smoke/bc/policy.npz`
+  (`72,723` bytes); metadata is stored in the `.npz` as `metadata.npy` (1-D `uint8` JSON array):
+  `obs_dim=89`, `num_actions=90`, `policy_layer_sizes=[64,64]`, `activation="silu"`,
+  `layer_norm=true`, `residual=true`, `shared_head=false`, `mode="1v1"`, `normalize_obs=false`.
+- **Config:** copied `configs/stage2_1v1.json` -> `build/phase5c_smoke/config.json` (shipped
+  `version: 2`), then set `self_play.pool_fraction = 1.0`, `self_play.pool_sampling = "uniform"`.
+  Shipped balanced weights active: `reward_weights` `goal=10`, `touch=1`, `flip_reset=0.5`,
+  `double_tap=0.5`, `double_tap_goal=1.0`, `musty_flick=0.5`, `mechanical_goal=1.0`,
+  `air_time=0.05`; `penalty_weights.spin_without_touch=0.05`.
+- **Main pool manifest:** `build/phase5c_smoke/pool/pool.json` with 2 npz entries `bc_smoke_v1`,
+  `bc_smoke_v2` both `path: "..\bc\policy.npz"`, `weight=1.0`, `elo=1000.0`, `tag="bc"`,
+  `source="phase5b_smoke"`. `python tools\checkpoint_pool.py validate --pool
+  build\phase5c_smoke\pool\pool.json --active-mode 1v1 --json` -> `ok=true`, `entry_count=2`,
+  `errors=[]`; `list` shows both entries (`mode=1v1`, `exists=yes`, `weight=1`, `elo=1000.00`).
+- **Extra `.pt` pool-entry test (`pool_pt`):** `build/phase5c_smoke/pool_pt/pool.json` has
+  `bc_smoke_v1` (npz) + `smoke_ckpt_pt` (`path: "..\ckpt"`, checkpoint directory with `POLICY.pt`
+  and `TRAIN_STATE.json`). `validate --pool build\phase5c_smoke\pool_pt\pool.json --active-mode
+  1v1 --json` -> `ok=true`, `entry_count=2`, `errors=[]`; entry kind `dir` with
+  `global_steps=532480`, `update=152`; `list` shows both. A separate 8-update trainer smoke
+  (`--total-steps 16384 --minibatch-size 4096 --epochs 1 --hidden-dims 64,64 --activation silu
+  --residual --layer-norm --init-policy-weights build\phase5c_smoke\bc\policy.npz --self-play
+  --self-play-chance 1.0 --opponent-pool build\phase5c_smoke\pool_pt --pool-sampling uniform
+  --pool-skip-incompatible --pool-max-entries 16 --elo --elo-interval 2 --elo-envs 64 --elo-steps
+  256 --cuda-graph --amp bf16 --metrics-file build\phase5c_smoke\metrics_pool_pt.jsonl --seed 42
+  --config build\phase5c_smoke\config.json`, wall `5.95 s`) completed all 8 updates,
+  `nan_count=0`, all finite, `pool_entries=2` on every row, and selected `smoke_ckpt_pt` 6 times /
+  `bc_smoke_v1` 2 times with no incompatible-entry warnings — confirms C++ loading/selection of a
+  `.pt` checkpoint-directory pool entry.
+- **BC `--eval-only` baseline** (wall `1.75 s`): command
+  `--mode 1v1 --num-envs 128 --rollout-steps 16 --total-steps 4096 --hidden-dims 64,64 --activation
+  silu --residual --layer-norm --eval-only --guard-eval --guard-episodes 16
+  --init-policy-weights build\phase5c_smoke\bc\policy.npz --eval-report
+  build\phase5c_smoke\eval_bc.json`. `eval_bc.json`: `guard_winrate=0.5` (`0` wins / `0` losses /
+  `16` draws), `guard_episodes=16`, `guard_freestyle_score=0`, all `guard_*_per_min=0`, `touches=0`,
+  `total_agent_steps=9600`, `steps_executed=300`, `nan_count=0`, `nan_free=true`,
+  `vram_allocated_mb=2.0439453125`, `vram_driver_used_mb=1231.75`, `policy_layers=[64,64]`,
+  `critic_layers=[64,64]`, `obs_dim=89`, `num_actions=90`, `activation="silu"`, `layer_norm=true`,
+  `residual=true`, `shared_head=false`.
+
+Exact Stage 2 smoke command executed (full run completed as written — no shortened `--total-steps`
+was needed; wall `108.79 s`):
+
+```powershell
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe `
+  --mode 1v1 --num-envs 128 --rollout-steps 16 --total-steps 524288 --minibatch-size 4096 --epochs 1 `
+  --hidden-dims 64,64 --activation silu --residual --layer-norm `
+  --config build\phase5c_smoke\config.json `
+  --init-policy-weights build\phase5c_smoke\bc\policy.npz `
+  --freeze-policy-updates 2 --policy-lr 1e-5 --critic-lr 3e-4 `
+  --lr-schedule cosine --lr-final 1e-5 `
+  --state-setter weighted --replay-file build\phase5b_smoke\rld1\glr\1v1_curated.bin `
+  --self-play --self-play-chance 0.25 `
+  --opponent-pool build\phase5c_smoke\pool --pool-sampling uniform --pool-skip-incompatible --pool-max-entries 16 `
+  --save-versions --versions-dir build\phase5c_smoke\versions --version-every-updates 4 `
+  --elo --elo-interval 4 --elo-envs 64 --elo-steps 512 `
+  --guard-eval --guard-interval 4 --guard-episodes 8 --guard-envs 16 `
+  --cuda-graph --amp bf16 `
+  --save build\phase5c_smoke\ckpt --save-interval 2 `
+  --metrics-file build\phase5c_smoke\metrics.jsonl --seed 42
+```
+
+| Metric | Local RTX 5060 Stage 2 smoke | Gate 5C-2 (Ada 4000) | Gate 5C-3 (L40S Stage 3) |
+| :--- | :--- | :--- | :--- |
+| Date / commit / GPU / driver / CUDA / LibTorch | `2026-12-22`; working tree on `b1bde0742caa55e7c98aaa0ebd742a6ae2b791b4` (Phase 5B) + uncommitted Phase 5C changes; RTX 5060 (`8151 MiB`, `sm_120`), driver `621.24`, CUDA `13.4` (`V13.4.92`), LibTorch `2.16.0+cu134` | `PENDING` (after Gates 5B-1/5B-2) | `PENDING` |
+| BC `.npz` path / metadata (`obs_dim`, `num_actions`, layers, activation, LayerNorm, residual, shared head) | `build/phase5c_smoke/bc/policy.npz` (`72,723` bytes, copied from `build/phase5b_smoke/bc/policy.npz`); `obs_dim=89`, `num_actions=90`, layers `[64,64]`, `silu`, LayerNorm `true`, residual `true`, shared head `false`, mode `1v1`, `normalize_obs=false`; `.npz` entry `metadata.npy` (uint8 JSON array) | `PENDING` | `PENDING` |
+| Config copy (`stage2_1v1_explore.json` / `stage2_1v1.json` / `stage3_1v1.json`) and overrides | `configs/stage2_1v1.json` -> `build/phase5c_smoke/config.json` (shipped `version=2`); smoke overrides `self_play.pool_fraction=1.0`, `pool_sampling="uniform"`; hot-reload edit bumped to `version=3`: `reward_weights.air_time 0.05->0.06`, `penalty_weights.spin_without_touch 0.05->0.06`, `self_play.pool_fraction 1.0->0.95` | `PENDING` | `PENDING` |
+| Pool manifest entries (ids, `.npz`/`.pt` kinds) / `checkpoint_pool.py validate` result | `build/phase5c_smoke/pool/pool.json`: 2 npz entries `bc_smoke_v1`, `bc_smoke_v2` -> `..\bc\policy.npz` (`weight=1.0`, `elo=1000.0`); `validate --active-mode 1v1 --json` -> `ok=true`, `entry_count=2`, `errors=[]`; `list` shows both (`exists=yes`). Extra `pool_pt/pool.json` (`bc_smoke_v1` npz + `smoke_ckpt_pt` dir `..\ckpt`) also `ok=true` and loaded/selected by the 8-update trainer smoke (`smoke_ckpt_pt` 6/8) | `PENDING` | `PENDING` |
+| `pool_entries` / `pool_elo` / `pool_win_rate` / `pool_selected_id` (finite, non-empty selection) | `pool_entries=2` on all `148` rows; `pool_elo` min `984.368164` / max `1006.23596` / final `1006.23596` (finite every row; persisted in `POOL_STATE.json`); `pool_win_rate` values `{-1, 0, 0.5, 0.666666687, 1}` (sentinel `-1` before match/no goals; final `0.5`); `pool_selected_id` non-empty on `39` rows (`bc_smoke_v1` `21`, `bc_smoke_v2` `18`; first update `1`, last update `148`) | `PENDING` | `PENDING` |
+| Steps / updates / wall time / overall `agent/s` (`sps_env`, `sps_train`) | `524,288` agent steps / `148` updates / `108.79 s` wall; overall `4,819` agent/s (`524,288 / 108.79`), `env_steps=303,104`; final `sps_env=132,254`, final `sps_train=44,120`; medians over rows `sps_env=280,637`, `sps_train=87,330`; `total_touches=292`, `total_goals=65`, final `mean_reward=+0.00291834`, final `ev=0.552106`, final `elo=1038.52` | `PENDING` | `PENDING` |
+| `metrics.jsonl` rows / keys per row / `nan_count` (must be `0`) / all values finite | `148` rows; `47` keys on normal update rows / `55` keys on the `37` guard-eval rows (`8` extra `guard_*` keys; `55` distinct keys total); `nan_count` sum `0` (`0` every row); all numeric values finite, no nulls/NaN/Inf; all 7 new reward/penalty keys present and finite on every row | `PENDING` | `PENDING` |
+| Reward telemetry: `reward_flip_reset`, `reward_double_tap`, `reward_double_tap_goal`, `reward_musty_flick`, `reward_mechanical_goal`, `reward_air_time`, `penalty_spin_without_touch` | Ranges over all 148 rows (all finite): `reward_flip_reset` `0`; `reward_double_tap` `0`; `reward_double_tap_goal` `0`; `reward_musty_flick` `0–0.000366210938`; `reward_mechanical_goal` `0–0.000244140625`; `reward_air_time` `0–0.00817871001`; `penalty_spin_without_touch` `0.0227539036–0.0408105478` (last `0.0370019525`) | `PENDING` | `PENDING` |
+| Freestyle/guard: `air_time_pct`, `spin_without_touch_pct`, mechanic events, `guard_winrate`, `guard_freestyle_score`, `guard_episodes`, `guard_*_per_min` | `air_time_pct` `87.30–92.36%` (last `90.09%`); `spin_without_touch_pct` `45.51–68.02%` (last `61.67%`); event sums `musty_flick_events=18`, `mechanical_goals=1` (`mechanical_goal_pct` max `50.0%`), `air_dribble_events=0`, `flip_reset_events=0`, `double_tap_events=0`, `double_tap_goals=0`; `37` guard rows, all guard fields finite: `guard_winrate=0.5`, `guard_episodes=8`, `guard_freestyle_score=0`, all `guard_*_per_min=0`, `guard_mechanical_goal_pct=0` | `PENDING` | `PENDING` |
+| VRAM: `vram_mb` allocated / driver used; pool budget (`~10 MB` per `[1024,1024,512,512]` policy; 8–16 entries `~80–160 MB`, estimate vs measured) | `vram_mb` (driver used in metrics) `1377.75–1429.75 MB`, final `1429.75 MB`; final log `vram_mb=3.7 (gpu_used=1429.8)` = torch allocated / driver used; `[64,64]` pool entries are tiny (`ckpt/POLICY.pt` `73,490` bytes); production `[1024,1024,512,512]` pool budget `~10 MB/entry` / `~80–160 MB` for 8–16 entries remains an estimate, not measured locally | `PENDING` | `PENDING` |
+| Supervisory run: mode (`dry-run`/`rule`/`llm`), edits applied, cooldown/rollbacks, `--reward-hack-guard` flags and outcomes | `dry-run --once`: exit `0`, `action=edit` proposal (`ppo.lr 0.000345`, `mutator_weights.aerial 0.12`), `[DRY-RUN]` log appended; config SHA256 unchanged (`9698AC0F...D847`), checkpoint file hashes unchanged, no `rollback_state.json` created. `rule --once --reward-hack-guard`: exit `0`, `action=rollback`, reason `reward_hacking_spin_without_touch` (`spin_without_touch_pct=61.67% >= 25.00%`, rose `16.16pp` vs baseline `45.51%`, `air_dribble_events 0 vs 0`, `touches_per_min 0 vs 41.3086`); wrote `ckpt/rollback_request.json` (`target=best`, `request_id=1`) and `ckpt/rollback_state.json` (`rollback_count=1`, `next_request_id=2`, `best_elo=1038.52014`, `best_update=144`, `last_rollback_update=148`, `prev_config=null`); config hash unchanged (no prior edit to restore) | `PENDING` | `PENDING` |
+| Checkpoint/resume: `POOL_STATE.json` present/restored, `guard_anchor/` saved, `--resume` continuation verified | Checkpoint contains `POLICY.pt`, `CRITIC.pt`, `POLICY_OPTIM.pt`, `CRITIC_OPTIM.pt`, `TRAIN_STATE.json` (`[64,64]`, `silu`, LayerNorm, residual, `has_shared_head=false`, `lr_schedule=cosine`, `policy_frozen_remaining=0`, `guard_last_eval_update=148`), `SKILL_RATINGS.json`, `POOL_STATE.json`, `guard_anchor/POLICY.pt`, `best/`; `versions/` has `16` snapshots. Resume from update `148` (no `--init-policy-weights`) succeeded after adding `--lr-schedule cosine --lr-final 1e-5`; `--total-steps 532480` ran 4 updates (`149–152`) in `3.59 s`, `nan_count=0`, all finite, first row `pool_elo=1006.23596` matching saved rating, entry ELOs restored (`bc_smoke_v1` `980.697876` unchanged; `bc_smoke_v2` `1013.06616 -> 1020.90894`), `metrics_resume.jsonl` written (4 rows; guard row at update 152) | `PENDING` | `PENDING` |
+| Hot-reload: `active_config_version` changes for new reward/penalty/pool keys without CUDA-Graph recapture | Initial `active_config_version=2` (updates `1–4`); config edited atomically `1.14 s` after launch (after first metrics row) to `version=3` (`air_time 0.05->0.06`, `spin_without_touch 0.05->0.06`, `pool_fraction 1.0->0.95`); `active_config_version=3` in updates `5–148` (`144` rows), run completed `Done ... config_v=3`, no crash or CUDA-Graph recapture error; stderr had only the two expected immutable structural warnings (`hidden_dim 64->1024`, `num_layers 2->4`) from the template `structural` block vs smoke `[64,64]` CLI topology, ignored as designed | `PENDING` | `PENDING` |
+| `gigalearn_cuda_train --eval-only --guard-eval` BC baseline report (finite, `nan_count=0`) | `eval_bc.json` written (wall `1.75 s`): `guard_winrate=0.5` (`16` draws / `16` episodes), `guard_episodes=16`, `guard_freestyle_score=0`, all freestyle/guard per-min `0`, `touches=0`, `total_agent_steps=9600`, `nan_count=0`, `nan_free=true`, `vram_allocated_mb=2.0439453125`, `vram_driver_used_mb=1231.75` | `PENDING` | `PENDING` |
+| Test suites: CTest `TORCH=OFF` / `TORCH=ON`, `pytest tests/python` (report actual output; do not restate unverified counts) | Verified this session: CTest `TORCH=OFF` `6/6` passed (`3.25 s`, includes `gigalearn_cuda_phase5c`); CTest `TORCH=ON` `11/11` passed (`17.31 s`, includes `gigalearn_cuda_phase5c` + `gigalearn_cuda_phase5c_torch`); `pytest tests\python -q` `99 passed` (`46.41 s`); all 5 read-only sibling repos clean under `git status --porcelain` | n/a | n/a |
+
+Notes and deviations from the runbook (all recorded honestly):
+
+- **Runbook fixes from real execution:** (1) §0.1/§3.1 metadata inspection used `z.read('metadata')`,
+  which fails on the Phase 5B fixture because its JSON is stored as `metadata.npy` (1-D `uint8`
+  array); the runbook snippets now handle both forms. (2) §2.3 resume command omitted the
+  structural `--lr-schedule cosine --lr-final 1e-5`; the first attempt failed with
+  `Learner::load_checkpoint: checkpoint lr_schedule mismatch: checkpoint has 'cosine', requested
+  'constant'`, then succeeded with the flags added (runbook updated). (3) The shipped
+  `configs/stage2_1v1.json` already has `version: 2`, so hot-reload incremented `2 -> 3` (not
+  `1 -> 2`). (4) Local resume used `--total-steps 532480` (`4` updates, `3.59 s`) instead of
+  `1048576` to keep Gate 5C-1 short; the main Stage 2 smoke ran the full `524288` steps as written
+  (`108.79 s`). (5) The supervisor `rule --once --reward-hack-guard` pass intentionally fired
+  `reward_hacking_spin_without_touch` on the tiny BC smoke policy (high spin-without-touch, no
+  touch/mechanic increase) and wrote a rollback request; the smoke run had already completed, so
+  no trainer processed that queued request (a subsequent resume would process it).
+- **Still pending:** Ada 4000 Gate 5C-2 and L40S Gate 5C-3 columns (including real Stage 3 style
+  self-play, LLM supervisor mode, production `[1024,1024,512,512]` topology timings, and measured
+  production pool VRAM budget). Local numbers above are from the `[64,64]` smoke fixture and are
+  not convergence benchmarks.
