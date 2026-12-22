@@ -33,6 +33,7 @@ struct BenchArgs {
     uint32_t warmup_steps = 50;
     uint32_t steps = 500;
     uint64_t seed = 42ULL;
+    bool cuda_graph = false;
     bool show_help = false;
 };
 
@@ -130,6 +131,7 @@ void print_usage(const char* exe_name) {
         << "  --warmup-steps <W>    Warmup rollout iterations before timing (default: 50)\n"
         << "  --steps <S>           Timed rollout iterations (default: 500)\n"
         << "  --seed <seed>         RNG seed for environment and GPU action sampling (default: 42)\n"
+        << "  --cuda-graph          Capture and replay rollout in 1 CUDA Graph (default: false)\n"
         << "  -h, --help            Show this help message\n";
 }
 
@@ -177,6 +179,16 @@ BenchArgs parse_args(int argc, char** argv) {
             args.steps = parse_u32(next_value(flag), flag);
         } else if (flag == "--seed") {
             args.seed = parse_u64(next_value(flag), flag);
+        } else if (flag == "--cuda-graph") {
+            if (inline_val.has_value()) {
+                throw std::invalid_argument("--cuda-graph does not take a value");
+            }
+            args.cuda_graph = true;
+        } else if (flag == "--no-cuda-graph") {
+            if (inline_val.has_value()) {
+                throw std::invalid_argument("--no-cuda-graph does not take a value");
+            }
+            args.cuda_graph = false;
         } else {
             throw std::invalid_argument("Unknown CLI argument: " + std::string(arg));
         }
@@ -260,20 +272,50 @@ void run_benchmark(
     }
     GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    CudaGraphHandle rollout_graph;
+    if (args.cuda_graph) {
+        cudaGraph_t captured = nullptr;
+        GIGALEARN_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        try {
+            launch_sample_random_actions(
+                d_action_rng.data(),
+                d_actions.data(),
+                total_cars,
+                num_actions,
+                stream);
+            env_set.step_core(d_actions.data(), args.tick_skip, false);
+            env_set.reset_masked(nullptr);
+        } catch (...) {
+            cudaGraph_t aborted = nullptr;
+            if (cudaStreamEndCapture(stream, &aborted) == cudaSuccess && aborted != nullptr) {
+                cudaGraphDestroy(aborted);
+            }
+            throw;
+        }
+        GIGALEARN_CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
+        rollout_graph.instantiate(captured);
+    }
+
     CudaEventGuard ev_start;
     CudaEventGuard ev_stop;
 
     GIGALEARN_CUDA_CHECK(cudaEventRecord(ev_start.event, stream));
     const auto t_start = std::chrono::steady_clock::now();
 
-    for (uint32_t s = 0; s < args.steps; ++s) {
-        launch_sample_random_actions(
-            d_action_rng.data(),
-            d_actions.data(),
-            total_cars,
-            num_actions,
-            stream);
-        env_set.step_and_reset(d_actions.data(), args.tick_skip);
+    if (args.cuda_graph) {
+        for (uint32_t s = 0; s < args.steps; ++s) {
+            rollout_graph.launch(stream);
+        }
+    } else {
+        for (uint32_t s = 0; s < args.steps; ++s) {
+            launch_sample_random_actions(
+                d_action_rng.data(),
+                d_actions.data(),
+                total_cars,
+                num_actions,
+                stream);
+            env_set.step_and_reset(d_actions.data(), args.tick_skip);
+        }
     }
 
     GIGALEARN_CUDA_CHECK(cudaEventRecord(ev_stop.event, stream));
@@ -300,7 +342,8 @@ void run_benchmark(
     const double physics_tps = total_physics_ticks / safe_elapsed_s;
 
     std::cout << "GigaLearn-CUDA v" << kVersionString
-              << " End-to-End GPU Rollout Benchmark (" << team_size << "v" << team_size << ")\n"
+              << " End-to-End GPU Rollout Benchmark (" << team_size << "v" << team_size << ") "
+              << (args.cuda_graph ? "(CUDA Graph)" : "(Eager)") << "\n"
               << std::fixed
               << "  Device         : " << device_prop.name
               << " (sm_" << device_prop.major << device_prop.minor << ")\n"
