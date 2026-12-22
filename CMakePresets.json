@@ -10,18 +10,41 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CUDA_ARCHITECTURES": "120"
       }
+    },
+    {
+      "name": "win-x64-ninja-release-torch",
+      "displayName": "Windows x64 Ninja Release (CUDA sm_120 + LibTorch)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win-x64-ninja-release-torch",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "120",
+        "GIGALEARN_ENABLE_TORCH": "ON",
+        "CMAKE_PREFIX_PATH": "C:/libtorch-cu134"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "win-x64-ninja-release",
       "configurePreset": "win-x64-ninja-release"
+    },
+    {
+      "name": "win-x64-ninja-release-torch",
+      "configurePreset": "win-x64-ninja-release-torch"
     }
   ],
   "testPresets": [
     {
       "name": "win-x64-ninja-release",
       "configurePreset": "win-x64-ninja-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "win-x64-ninja-release-torch",
+      "configurePreset": "win-x64-ninja-release-torch",
       "output": {
         "outputOnFailure": true
       }

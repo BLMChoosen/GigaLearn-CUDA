@@ -89,6 +89,8 @@ endif()
 
 add_library(gigalearn_cuda_core STATIC
     src/runtime_probe.cu
+    src/gae_kernel.cu
+    src/welford_kernel.cu
 )
 add_library(GigaLearn::CUDA ALIAS gigalearn_cuda_core)
 
@@ -124,13 +126,89 @@ endif()
 
 set(_gigalearn_has_torch 0)
 if(GIGALEARN_ENABLE_TORCH)
-    find_package(Torch REQUIRED)
-    target_link_libraries(gigalearn_cuda_core PUBLIC ${TORCH_LIBRARIES})
-    if(DEFINED TORCH_INCLUDE_DIRS)
-        target_include_directories(gigalearn_cuda_core PUBLIC ${TORCH_INCLUDE_DIRS})
+    # LibTorch's public/cuda.cmake mutates CMAKE_CUDA_ARCHITECTURES and CMAKE_CUDA_FLAGS*
+    # (and Caffe2Targets.cmake injects bare /EHsc;/bigobj into INTERFACE_COMPILE_OPTIONS).
+    # Save CUDA variables around find_package(Torch) and never link TORCH_LIBRARIES to .cu targets.
+    if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(_gigalearn_had_cuda_architectures TRUE)
+        set(_gigalearn_saved_cuda_architectures "${CMAKE_CUDA_ARCHITECTURES}")
+    else()
+        set(_gigalearn_had_cuda_architectures FALSE)
     endif()
+    set(_gigalearn_saved_cuda_flags "${CMAKE_CUDA_FLAGS}")
+    set(_gigalearn_saved_cuda_flags_debug "${CMAKE_CUDA_FLAGS_DEBUG}")
+    set(_gigalearn_saved_cuda_flags_release "${CMAKE_CUDA_FLAGS_RELEASE}")
+    set(_gigalearn_saved_cuda_flags_relwithdebinfo "${CMAKE_CUDA_FLAGS_RELWITHDEBINFO}")
+    set(_gigalearn_saved_cuda_flags_minsizerel "${CMAKE_CUDA_FLAGS_MINSIZEREL}")
+    if(DEFINED CUDA_PROPAGATE_HOST_FLAGS_BLOCKLIST)
+        set(_gigalearn_had_cuda_blocklist TRUE)
+        set(_gigalearn_saved_cuda_blocklist "${CUDA_PROPAGATE_HOST_FLAGS_BLOCKLIST}")
+    else()
+        set(_gigalearn_had_cuda_blocklist FALSE)
+    endif()
+
+    find_package(Torch REQUIRED)
+
+    if(_gigalearn_had_cuda_architectures)
+        set(CMAKE_CUDA_ARCHITECTURES "${_gigalearn_saved_cuda_architectures}")
+    else()
+        unset(CMAKE_CUDA_ARCHITECTURES)
+    endif()
+    set(CMAKE_CUDA_FLAGS "${_gigalearn_saved_cuda_flags}")
+    set(CMAKE_CUDA_FLAGS_DEBUG "${_gigalearn_saved_cuda_flags_debug}")
+    set(CMAKE_CUDA_FLAGS_RELEASE "${_gigalearn_saved_cuda_flags_release}")
+    set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "${_gigalearn_saved_cuda_flags_relwithdebinfo}")
+    set(CMAKE_CUDA_FLAGS_MINSIZEREL "${_gigalearn_saved_cuda_flags_minsizerel}")
+    if(_gigalearn_had_cuda_blocklist)
+        set(CUDA_PROPAGATE_HOST_FLAGS_BLOCKLIST "${_gigalearn_saved_cuda_blocklist}")
+    else()
+        unset(CUDA_PROPAGATE_HOST_FLAGS_BLOCKLIST)
+    endif()
+
+    if(DEFINED TORCH_INSTALL_PREFIX AND EXISTS "${TORCH_INSTALL_PREFIX}/lib")
+        set(_gigalearn_torch_lib_dir "${TORCH_INSTALL_PREFIX}/lib")
+    elseif(DEFINED Torch_DIR)
+        get_filename_component(_gigalearn_torch_prefix "${Torch_DIR}/../../.." ABSOLUTE)
+        set(_gigalearn_torch_lib_dir "${_gigalearn_torch_prefix}/lib")
+    else()
+        set(_gigalearn_torch_lib_dir "")
+    endif()
+
+    if(DEFINED CUDAToolkit_LIBRARY_DIR)
+        get_filename_component(_gigalearn_cuda_cupti_dir "${CUDAToolkit_LIBRARY_DIR}/../../extras/CUPTI/lib/x64" ABSOLUTE)
+    else()
+        set(_gigalearn_cuda_cupti_dir "")
+    endif()
+
+    function(gigalearn_copy_torch_dlls target_name)
+        if(WIN32 AND _gigalearn_torch_lib_dir AND EXISTS "${_gigalearn_torch_lib_dir}")
+            file(GLOB _gigalearn_torch_dlls CONFIGURE_DEPENDS "${_gigalearn_torch_lib_dir}/*.dll")
+            if(_gigalearn_torch_dlls)
+                add_custom_command(TARGET ${target_name} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        ${_gigalearn_torch_dlls}
+                        $<TARGET_FILE_DIR:${target_name}>
+                    COMMAND_EXPAND_LISTS
+                    COMMENT "Copying LibTorch runtime DLLs for ${target_name}"
+                )
+            endif()
+        endif()
+        if(WIN32 AND _gigalearn_cuda_cupti_dir AND EXISTS "${_gigalearn_cuda_cupti_dir}")
+            file(GLOB _gigalearn_cupti_dlls CONFIGURE_DEPENDS "${_gigalearn_cuda_cupti_dir}/cupti64_*.dll")
+            if(_gigalearn_cupti_dlls)
+                add_custom_command(TARGET ${target_name} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        ${_gigalearn_cupti_dlls}
+                        $<TARGET_FILE_DIR:${target_name}>
+                    COMMAND_EXPAND_LISTS
+                    COMMENT "Copying CUDA CUPTI runtime DLLs for ${target_name}"
+                )
+            endif()
+        endif()
+    endfunction()
+
     set(_gigalearn_has_torch 1)
-    message(STATUS "GigaLearn-CUDA: LibTorch enabled")
+    message(STATUS "GigaLearn-CUDA: LibTorch enabled (prefix=${TORCH_INSTALL_PREFIX})")
 else()
     message(STATUS "GigaLearn-CUDA: LibTorch disabled (GIGALEARN_ENABLE_TORCH=OFF)")
 endif()
@@ -140,6 +218,49 @@ target_compile_definitions(gigalearn_cuda_core
         GIGALEARN_HAS_ROCKETSIM=${_gigalearn_has_rocketsim}
         GIGALEARN_HAS_TORCH=${_gigalearn_has_torch}
 )
+
+if(GIGALEARN_ENABLE_TORCH AND _gigalearn_has_rocketsim EQUAL 1)
+    add_library(gigalearn_cuda_torch STATIC
+        src/torch_env_view.cpp
+        src/models.cpp
+        src/experience_buffer.cpp
+        src/gae.cpp
+        src/welford_stat.cpp
+        src/ppo_learner.cpp
+        src/learner.cpp
+    )
+    add_library(GigaLearn::Torch ALIAS gigalearn_cuda_torch)
+
+    target_link_libraries(gigalearn_cuda_torch
+        PUBLIC
+            GigaLearn::CUDA
+            ${TORCH_LIBRARIES}
+    )
+    if(DEFINED TORCH_INCLUDE_DIRS)
+        target_include_directories(gigalearn_cuda_torch PUBLIC ${TORCH_INCLUDE_DIRS})
+    endif()
+    if(MSVC)
+        target_compile_options(gigalearn_cuda_torch
+            PUBLIC
+                $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+        )
+    endif()
+
+    add_executable(gigalearn_cuda_train
+        src/train_main.cpp
+    )
+    target_link_libraries(gigalearn_cuda_train
+        PRIVATE
+            GigaLearn::Torch
+    )
+    if(MSVC)
+        target_compile_options(gigalearn_cuda_train
+            PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+        )
+    endif()
+    gigalearn_copy_torch_dlls(gigalearn_cuda_train)
+endif()
 
 if(GIGALEARN_BUILD_TESTS)
     enable_testing()
@@ -175,6 +296,24 @@ if(GIGALEARN_BUILD_TESTS)
             )
         endif()
         add_test(NAME gigalearn_cuda_parity COMMAND gigalearn_cuda_parity)
+
+        if(GIGALEARN_ENABLE_TORCH)
+            add_executable(gigalearn_cuda_torch_test
+                tests/test_torch_integration.cpp
+            )
+            target_link_libraries(gigalearn_cuda_torch_test
+                PRIVATE
+                    GigaLearn::Torch
+            )
+            if(MSVC)
+                target_compile_options(gigalearn_cuda_torch_test
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+                )
+            endif()
+            gigalearn_copy_torch_dlls(gigalearn_cuda_torch_test)
+            add_test(NAME gigalearn_cuda_torch_test COMMAND gigalearn_cuda_torch_test)
+        endif()
     endif()
 endif()
 
