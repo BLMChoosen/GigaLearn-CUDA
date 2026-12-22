@@ -1,6 +1,6 @@
 # GigaLearn-CUDA Benchmarks
 
-This document records reproducible GPU rollout (`gigalearn_cuda_bench`) and pure-GPU PPO training (`gigalearn_cuda_train`) benchmarks for **`GigaLearn-CUDA v1.1.0`** on Windows x64, covering Phase 1/2 baselines, final Phase 3 (`v1.0.0`) results (Monolithic CUDA Graph, Mixed Precision `bf16`/`fp16`, and GPU Self-Play + ELO), Phase 4 (`v1.1.0`) curriculum validation, `compute-sanitizer` Windows host verification, and final comparisons against `RLGym-CUDA` on the same RTX 5060 GPU.
+This document records reproducible GPU rollout (`gigalearn_cuda_bench`) and pure-GPU PPO training (`gigalearn_cuda_train`) benchmarks for **`GigaLearn-CUDA v1.1.0`** on Windows x64, covering Phase 1/2 baselines, final Phase 3 (`v1.0.0`) results (Monolithic CUDA Graph, Mixed Precision `bf16`/`fp16`, and GPU Self-Play + ELO), Phase 4 (`v1.1.0`) curriculum validation, `compute-sanitizer` Windows host verification, final comparisons against `RLGym-CUDA` on the same RTX 5060 GPU, and Phase 5A regression/benchmark results.
 
 ---
 
@@ -246,3 +246,58 @@ expected early), `nan_count=0`, `goals_per_min` max `1.126`, `touches_per_min` m
 subpackages; hosted Linux CI (`nvidia/cuda:13.4.1-devel-ubuntu24.04`, job
 `build-linux-full`) compile-validates the full Linux preset with LibTorch `2.16.0+cu134` + NCCL
 `ON` (see the Actions run for the exact status of the latest commit).
+
+---
+
+## Phase 5A (`v1.1.0` + Phase 5A) Regression & Benchmark Notes
+
+Phase 5A keeps the `v1.1.0` default rollout/PPO path intact: device-side freestyle detectors are
+**always-on** inside `GpuEnvSet::step_core()` (fixed-address state/counters, block-reduced
+atomics, no host copies in the hot path), while new network/PPO/mutator features are opt-in
+(`--activation silu|gelu`, `--residual`, `--hidden-dims/--critic-dims`, `--lr-schedule`,
+`--freeze-policy-updates`) and `--guard-eval` is off by default (no isolated env/anchor is
+constructed and no `guard_*` keys are written when disabled). `gigalearn_cuda_bench` therefore
+exercises the detectors automatically with no new flag and can be compared directly against the
+`v1.1.0` tables above.
+
+### Methodology (Windows PowerShell 5.1)
+
+1. Build and test both presets: `ctest --preset win-x64-ninja-release --output-on-failure`
+   (`5/5`, adds `gigalearn_cuda_phase5`), `ctest --preset win-x64-ninja-release-torch
+   --output-on-failure` (`8/8`, adds `gigalearn_cuda_phase5_torch`), and `python -m pytest
+   tests\python -q` (`20/20`).
+2. Rollout regression: run `gigalearn_cuda_bench.exe --team-size 1` and `--team-size 2` with
+   `--num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --cuda-graph` (and eager without
+   `--cuda-graph`) on the same workstation; compare env/s and agent/s against the `v1.1.0` tables
+   above (acceptance target: detector overhead `<= 5%`, or optimization/documentation if above).
+3. Phase 5A smoke training (`1v1` and `2v2`) with the new flags enabled (see the Phase 5A
+   PowerShell example in [README.md](../README.md)):
+   `--hidden-dims 1024,1024,512,512 --activation silu --residual --layer-norm
+   --lr-schedule cosine --lr-final 5e-5 --policy-lr 1e-4 --critic-lr 3e-4
+   --freeze-policy-updates 1 --state-setter weighted --cuda-graph --amp bf16 --guard-eval
+   --guard-interval 1 --guard-episodes 4 --guard-envs 16 --metrics-file ...`. Expected checks:
+   `nan_count = 0`, finite `metrics.jsonl`, all legacy keys plus the 9 freestyle keys on every row,
+   `guard_*` keys only on guard-eval rows, stable VRAM, CUDA Graph active, and the 5 read-only
+   sibling repositories clean under `git status --porcelain`.
+
+```powershell
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 1 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --cuda-graph
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 2 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --cuda-graph
+```
+
+### Phase 5A Regression Results
+
+Measured on the same RTX 5060 workstation (`2026-12-22`, `--num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --seed 42`; medians of 5 alternating runs of the `v1.1.0` baseline commit `a3c2ccc` vs this Phase 5A build, same session):
+
+| Mode | Config | `v1.1.0` baseline median | Phase 5A median | Delta |
+| :--- | :--- | ---: | ---: | ---: |
+| `1v1` | Eager | `3,116,100` env/s | `3,011,108` env/s | **`-3.37%`** |
+| `1v1` | `--cuda-graph` | `3,710,425` env/s | `3,639,317` env/s | **`-1.92%`** |
+| `2v2` | Eager | `1,467,407` env/s | `1,463,154` env/s | **`-0.29%`** |
+| `2v2` | `--cuda-graph` | `1,671,707` env/s | `1,671,757` env/s | **`+0.00%`** |
+
+- **Detector overhead:** always-on device-side detectors (fixed-address state, one fused kernel per agent step, block-reduced atomics) stay within the `<=5%` budget in every mode (worst median `-3.37%` eager `1v1`; `-1.92%` / `+0.00%` with `--cuda-graph`). Absolute throughput in this session was lower than the historical `v1.1.0` table above for both baseline and Phase 5A because the workstation GPU was running at `~2752 MHz` SM clock (`3090 MHz` max) under desktop load; the side-by-side `a3c2ccc` comparison isolates the code change. A control build with detector launches disabled measured `3.89M` env/s vs `3.89M` current in one `1v1` graph run, confirming detector overhead is within run-to-run variance.
+- **Phase 5A feature smoke `2v2`** (`--hidden-dims 1024,1024,512,512 --activation silu --residual --layer-norm --lr-schedule cosine --lr-final 5e-5 --policy-lr 1e-4 --critic-lr 3e-4 --freeze-policy-updates 1 --cuda-graph --amp bf16 --state-setter weighted --guard-eval --guard-interval 1 --guard-episodes 4 --guard-envs 16`, `N=128`, `T=16`, `524,288` steps, `64` updates): `64` rows, `44` keys/row (`25` legacy + `lr_policy`/`lr_critic` + `9` freestyle + `8` `guard_*`), `nan_count=0` sum, all finite; LR cosine reached `5.003e-5` (`policy`) and `5.015e-5` (`critic`) at the final update; `guard_winrate=50%`, `guard_freestyle_score=0`, `guard_episodes=4`; `1` `musty_flick_events` observed; `73.7 MiB` torch allocated / `1749.8 MiB` driver used (stable); `ckpt/guard_anchor/POLICY.pt` written and `TRAIN_STATE.json` persisted `[1024,1024,512,512]`, `activation=silu`, `residual=true`, `lr_schedule=cosine`, `lr_final=5e-5`, `policy_lr=1e-4`, `critic_lr=3e-4`, `policy_frozen_remaining=0`, `guard_updates_since_eval=0`.
+- **Phase 5A feature smoke `1v1`** (`--hidden-dims 128,128 --activation gelu --residual --layer-norm --lr-schedule linear --lr-final 1e-4 --policy-lr 2e-4 --critic-lr 4e-4 --freeze-policy-updates 1 --cuda-graph --amp bf16 --state-setter weighted --guard-eval --guard-interval 1 --guard-episodes 2 --guard-envs 4`, `4` updates): `4` rows, `44` keys/row, `nan_count=0`, LR reached `1.25e-4` (`policy`) / `1.75e-4` (`critic`) at update 4 (`progress=0.75`), guard keys finite (`guard_episodes=2`).
+- **Resume compatibility:** `build/run4/ckpt` (`v1.1.0`/Phase 4 checkpoint, 512x512 Tanh + LayerNorm, no new metadata fields) resumed with `--hidden-dims 512,512 --activation tanh --layer-norm` for 2 additional updates with matching old and new metric keys, finite losses, `nan_count=0`.
+- **Final regression verification:** CTest `5/5` (`win-x64-ninja-release`) and `8/8` (`win-x64-ninja-release-torch`), `pytest tests/python -q` `20/20`; all 5 read-only sibling repositories clean under `git status --porcelain`; `.agents/skills/` and `skills-lock.json` untouched; `build/` ignored.

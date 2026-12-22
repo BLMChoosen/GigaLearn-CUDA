@@ -4,7 +4,7 @@ This document provides a code-verified technical mapping between:
 
 1. **`GigaLearn-Original`** (`C:\Users\Choosen\Documents\Estudo-Executor\GigaLearn-Original`, remote `https://github.com/ZealanL/GigaLearnCPP-Leak.git`, branch `main`, commit `86e11c3881a21225a43c36b14af40f0b3c87e7dd`) — `GigaLearnCPP` (`namespace GGL`) and `RLGymCPP` (`namespace RLGC`).
 2. **`RocketSim-CUDA`** (`C:\Users\Choosen\Documents\Estudo-Executor\RocketSim`, `v0.1.10`, commit `a30d0ac2`) — C++20/CUDA SoA physics engine (`rocketsim_cuda::SimContext` and `include/rocketsim_cuda/types/*.cuh`).
-3. **`GigaLearn-CUDA`** (`v0.1.0` Phase 0 scaffold → Phase 1–3 implementation) — GPU-native C++20 + CUDA + LibTorch PPO architecture with **zero host-device transfers in the rollout/learning hot path**.
+3. **`GigaLearn-CUDA`** (`v0.1.0` Phase 0 scaffold → Phase 1–5A implementation) — GPU-native C++20 + CUDA + LibTorch PPO architecture with **zero host-device transfers in the rollout/learning hot path**.
 
 Every class, struct, enum, method, field, header path, and tensor layout below was verified directly against files on disk.
 
@@ -105,3 +105,49 @@ Verified directly in `C:\Users\Choosen\Documents\Estudo-Executor\RocketSim\inclu
    `CarStateSoA.has_flipped` is `1` when the car **has already flipped** since leaving the ground. In `GigaLearn-Original` (`DefaultAction::GetActionMask`), flip availability (`HasFlipOrJump()`) depends on `!has_double_jumped && !has_flipped && air_time_since_jump < DOUBLEJUMP_MAX_DELAY` (plus `is_on_ground` / turtled contact). GPU action-masking and observation kernels must compute flip availability from `has_jumped`, `has_double_jumped`, `has_flipped`, and `air_time_since_jump` rather than treating `has_flipped == 1` as "flip available".
 5. **Quaternion Representation vs. Basis Vectors:**
    `BallStateSoA` and `CarStateSoA` store unit quaternions `(q_w, q_x, q_y, q_z)`, whereas `GigaLearn-Original` (`DefaultObs`, `AdvancedObs`, `FaceBallReward`, `RenderSender`) consumes `rotMat.forward`, `rotMat.right`, and `rotMat.up`. GPU observation/reward kernels convert `(q_w, q_x, q_y, q_z)` to `forward`/`up` in registers via closed-form quaternion arithmetic with zero intermediate VRAM allocations.
+
+---
+
+## 6. Phase 5A Additions (Verified on Disk)
+
+No `GigaLearn-Original` counterpart exists for the freestyle detectors, guard eval, or the new residual/PPO extensions; the table records the actual `GigaLearn-CUDA` symbols and their hooks.
+
+### 6.1 Device-Side Freestyle Detectors & Telemetry
+
+| Module / Symbol | File | Responsibilities & Hooks |
+| :--- | :--- | :--- |
+| `MechanicEventCounters` (10 `uint64_t` fields: `air_dribble_events`, `flip_reset_events`, `double_tap_events`, `double_tap_goals`, `musty_flick_events`, `mechanical_goals`, `air_steps`, `spin_without_touch_steps`, `total_agent_steps`, `total_goals`) | `include/gigalearn_cuda/mechanic_detector.cuh` | Aggregated device counters since last `reset_mechanic_counters()`; read to host only at update/eval boundaries. |
+| `MechanicDetectorEnvState` (`team_mech_window[2]`, `prev_ball_vel_*`, `prev_is_goal`) | `include/gigalearn_cuda/mechanic_detector.cuh` | Per-env POD detector state (5 s mechanical-goal wave per team, pre-step ball velocity fallback, goal rising-edge latch). |
+| `MechanicDetectorCarState` (air-dribble streak/gap/emitted; flip-reset prev flags + cooldown; double-tap stage/timers/goal team/cooldown; musty cooldown; spin touch-grace state) | `include/gigalearn_cuda/mechanic_detector.cuh` | Per-car POD detector state (`num_envs * cars_per_env`). |
+| `MechanicDetectorBuffers`, `MechanicDetectorStateView`, `mechanic_detector::*` thresholds/constants | `include/gigalearn_cuda/mechanic_detector.cuh` | RAII fixed-address VRAM allocation (`env_state`, `car_state`, `counters`), async zeroing, threshold single source of truth. |
+| `launch_update_mechanic_detectors`, `launch_update_mechanic_detectors_raw`, `launch_reset_mechanic_detector_state`, `launch_reset_mechanic_detector_state_masked`, `launch_zero_mechanic_counters`; kernels `k_update_mechanic_detectors`, `k_reset_mechanic_detector_state[_masked]` | `src/mechanic_detector.cu` | Single fused-ish detector kernel per agent step (`block-reduced` integer `atomicAdd` aggregation); raw entry point for synthetic tests. |
+| `GpuEnvSet::step_core()` hook | `src/env_set.cu` | Calls `launch_update_mechanic_detectors(...)` after `launch_compute_deltas_and_terminals_device()` and `launch_compute_rewards_fused_device()` (reads `EventCountersSoA` deltas / prev ball velocity). |
+| `GpuEnvSet::reset()`, `GpuEnvSet::reset_masked()` | `src/env_set.cu` | `reset()` zeroes per-env/car state + aggregate counters; `reset_masked()` calls `launch_reset_mechanic_detector_state_masked(mask, ...)` and never touches aggregate counters. |
+| `GpuEnvSet::reset_mechanic_counters()`, `read_mechanic_counters(MechanicEventCounters&)`, `d_mechanic_counters()`, `d_mechanic_env_state()`, `d_mechanic_car_state()`, `detector_buffers_` | `include/gigalearn_cuda/env_set.cuh`, `src/env_set.cu` | Boundary-only D2H copy + stream sync in `read_mechanic_counters()`; buffer accessors for tests/parity. |
+| `Learner` metric assembly | `src/learner.cpp` | Reads counters after the PPO update via `env_set_->read_mechanic_counters()`, computes `mechanical_goal_pct`, `air_time_pct`, `spin_without_touch_pct`, appends the 9 freestyle keys after `lr_critic` on every `metrics.jsonl` row; `guard_*` keys appended only when `guard_result.ran`. |
+
+### 6.2 Guard Evaluation & Supervisor
+
+| Module / Symbol | File | Responsibilities & Hooks |
+| :--- | :--- | :--- |
+| `GuardEvalConfig` (`enabled`, `interval_updates`, `episodes`, `num_envs`, `step_timeout_seconds`, `Anchor {Initial, Best, Checkpoint}`, freestyle weights + mechanical-goal bonus), `GuardEvalResult` (`ran`, `episodes`, wins/losses/draws, `win_rate`, per-min rates, `mechanical_goal_pct`, `freestyle_score`, `counters`), `validate_guard_eval_config` | `include/gigalearn_cuda/policy_version_manager.hpp`, `src/policy_version_manager.cpp` | Fixed-seed deterministic evaluation contract; validation when enabled (even `cars_per_env >= 2`, `interval_updates >= 1`, `episodes >= 1`, `num_envs >= 1`, finite `step_timeout_seconds > 0`, finite non-negative weights). |
+| `PolicyVersionManager::init_or_update_guard_anchor`, `has_guard_anchor`, `guard_anchor_models`, `save_guard_anchor`, `load_guard_anchor`, `run_guard_eval` | `include/gigalearn_cuda/policy_version_manager.hpp`, `src/policy_version_manager.cpp` | Frozen anchor (`shared_head` + `policy`, no grads, eval mode) persisted at `<ckpt>/guard_anchor/POLICY.pt` (+ `SHARED_HEAD.pt`, no optimizer); isolated `guard_env_set_` / `guard_env_view_` (`FuzzedKickoffState`, goal/timeout terminals, default reward, env seed `base_seed ^ 0x5D5D5D5D9E3779B9`, fixed re-seed `base_seed ^ 0xABCDEF0123456789` + `reset()` per eval), balanced team indices (`guard_cur_indices_` / `guard_anc_indices_`), quotas summing to `episodes`, deterministic argmax inference, `read_mechanic_counters()` at end, step-cap guard. Members declared before `guard_env_set_` for ADR-003 teardown order. |
+| `Learner` guard wiring | `src/learner.cpp`, `src/train_main.cpp` | CLI `--guard-eval`, `--guard-interval`, `--guard-episodes`, `--guard-envs`, `--guard-step-timeout`, `--guard-anchor`; rank-0 only, disabled on non-zero ranks; persists/saves anchor, `guard_updates_since_eval`, `guard_last_eval_update`; calls `run_guard_eval()` when `guard_updates_since_eval_ >= interval_updates`; no isolated env/anchor created when disabled. |
+| `tools/supervisor.py` guard rollback | `tools/supervisor.py` | `PARAM_BOUNDS` adds 3 mutators + `ppo.policy_lr/critic_lr/shared_head_lr`; `FREESTYLE_METRIC_KEYS` (9), `GUARD_METRIC_KEYS` (7); `default_rollback_state()` adds `pre_edit_guard_winrate`, `pre_edit_guard_freestyle_score`, `pre_edit_guard_metrics`, `pending_evaluation`; `check_rollback(..., rollback_guard_drop=0.15)`; `_build_llm_prompt()` references `docs/SUPERVISOR_PROMPT.md`. |
+
+### 6.3 Network Architecture & PPO Extensions
+
+| Module / Symbol | File | Responsibilities & Hooks |
+| :--- | :--- | :--- |
+| `ModelActivationType::{SiLU, GELU}`, `PartialModelConfig::residual`, `ActivationImpl`, `ResidualBlockImpl` (`linear`, optional `layer_norm`, `activation`, `forward` returns `input + out`) | `include/gigalearn_cuda/models.hpp`, `src/models.cpp` | `--activation silu|gelu`; `--residual` uses `ResidualBlock` for hidden layers `layer_idx > 0` with `last_size == width` (`y = x + Act(LayerNorm?(Linear(x)))`), otherwise legacy `Linear -> [LayerNorm] -> Act`; `residual=false` keeps legacy `seq_` module layout/keys. |
+| `Model::seq_` save/load (`torch::save`/`torch::load`, `collect_seq_param_shapes`, `*_OPTIM.pt`) | `src/models.cpp` | Checkpoint serialization unchanged; shape mismatch checked before/after load; old checkpoints load when residual=false and same topology. |
+| `LRScheduleType`, `parse_lr_schedule`, `lr_schedule_name`, `lr_schedule_factor`; `PPOLearnerConfig::{lr_schedule, lr_final, shared_head_lr}`; `PPOLearner::{set_policy_frozen, policy_frozen}` | `include/gigalearn_cuda/ppo_learner.hpp`, `src/ppo_learner.cpp` | Constant/linear/cosine LR factor helpers; `set_policy_frozen` gates policy/shared-head optimizer steps while critic trains. |
+| `ModelSet::set_learning_rates(policy_lr, critic_lr, shared_head_lr)`, `Learner` schedule/freeze loop | `include/gigalearn_cuda/models.hpp`, `src/models.cpp`, `src/learner.cpp` | `Learner` computes `progress = global_steps_ / total_steps`, applies per-model effective LRs before `ppo_->learn`, decrements `policy_frozen_remaining_` after each update; persists `lr_schedule`, `lr_final`, `policy_lr`, `critic_lr`, `shared_head_lr`, `freeze_policy_updates`, `policy_frozen_remaining` in `TRAIN_STATE.json`; emits `lr_policy`/`lr_critic` in `metrics.jsonl`. |
+
+### 6.4 13 State Setters & Dynamic/NCCL Config
+
+| Module / Symbol | File | Responsibilities & Hooks |
+| :--- | :--- | :--- |
+| `StateSetterMode::{WallAirDribbleState=11, BackboardDoubleTapState=12, HoodFlickMustyState=13}`, `kNumMutators=13`, `MutatorWeights::weights[13]` | `include/gigalearn_cuda/state_setter.cuh` | Legacy modes `0..9` unchanged; weight indices `0..9` map 1:1 to modes `0..9`, weight indices `10..12` map to modes `11..13` (`selected_mode += 1` when `>= 10`; enum `10` is `WeightedCurriculum`). |
+| `apply_wall_air_dribble_env`, `apply_backboard_double_tap_env`, `apply_hood_flick_musty_env`, kernel `k_apply_curriculum_state_setter` | `src/state_setter.cu` | Philox device RNG setups: side-wall air dribble (`z 240–650`, ball `185–250` uu off wall, boost `70–100`), backboard double tap (ball `|y| 4200–4700`, `z 760–1350`, timed `0.62–1.15 s` to `|y|=5028.75`, airborne chaser boost `60–100`), hood flick/musty (`x ±3000`, `y dir*400..3300`, speed `600–1300`, ball over hood ~`137–156` uu, boost `55–100`); team/side mirroring; on-device weighted selection with clamp/fallback; replay weight zeroed when no replay data. |
+| `DynamicMutatorWeightsConfig::{wall_air_dribble, backboard_double_tap, hood_flick_musty}`, `DynamicPPOConfig::{policy_lr, critic_lr, shared_head_lr}`, `PackedDynamicConfig::mutator_weights[13]`, `ppo_policy_lr/ppo_critic_lr/ppo_shared_head_lr`, `static_assert` trivially-copyable/standard-layout, `pack_dynamic_config`/`unpack_dynamic_config`, `to_mutator_weights` | `include/gigalearn_cuda/config.hpp`, `src/config.cpp` | Dynamic JSON parsing/serialization, clamp (`mutator_weights` `[0,100]`, per-model LRs `[1e-6,1e-2]` when `>= 0` with `-1` inherit sentinel), all-zero mutator fallback `kickoff=1`; POD payload broadcast by `src/distributed.cpp` over NCCL without CUDA Graph recapture. |

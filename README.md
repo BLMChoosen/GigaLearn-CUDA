@@ -21,8 +21,8 @@
 
 </div>
 
-> **Current Status — `v1.1.0` (Phase 4 Complete — SSL Harness + Linux/Multi-GPU Ready):**
-> `GigaLearn-CUDA v1.0.0` completed the full pure-GPU RL stack on a caller-owned `cudaStreamNonBlocking` stream (`CUDA 13.4`, `sm_120`, LibTorch `2.16.0+cu134`): monolithic 1-step CUDA Graph rollout capture (`--cuda-graph`), Tensor Core mixed precision (`--amp fp16|bf16`), GPU `PolicyVersionManager` self-play & ELO tracking (`--self-play --elo`), native C++ `RocketSimVis` UDP streaming (`--render-env`, zero `pybind11`), and GitHub Actions CI (`.github/workflows/ci.yml`). **`v1.1.0`** adds the SSL harness: GPU aerial curriculum mutators (`shot_striker`, `save_defense`, `aerial`, `air_dribble`, `double_tap`, `wall_play`, `weighted`), `ReplayStateSetter` (`GLR1` flat binary + `tools/prepare_replays.py`), extra fused rewards (`air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `save_boost`, `demo`, `zero_sum`, `team_spirit`), configurable sized/LayerNorm networks, dynamic `config.json` with strict C++ clamp/hot-reload, rich reward-invariant `metrics.jsonl`, `tools/supervisor.py` (cooldown + auto-rollback, dry-run/rule/LLM), Linux presets + POSIX sockets + `device_id` + optional NCCL multi-GPU (`--rank/--local-rank/--world-size`). On NVIDIA GeForce RTX 5060 (`sm_120`):
+> **Current Status — `v1.1.0` + Phase 5A (Freestyle Architecture, Device Detectors, Guard Eval & Supervisor):**
+> `GigaLearn-CUDA v1.0.0` completed the full pure-GPU RL stack on a caller-owned `cudaStreamNonBlocking` stream (`CUDA 13.4`, `sm_120`, LibTorch `2.16.0+cu134`): monolithic 1-step CUDA Graph rollout capture (`--cuda-graph`), Tensor Core mixed precision (`--amp fp16|bf16`), GPU `PolicyVersionManager` self-play & ELO tracking (`--self-play --elo`), native C++ `RocketSimVis` UDP streaming (`--render-env`, zero `pybind11`), and GitHub Actions CI (`.github/workflows/ci.yml`). **`v1.1.0`** adds the SSL harness: GPU aerial curriculum mutators (`shot_striker`, `save_defense`, `aerial`, `air_dribble`, `double_tap`, `wall_play`, `weighted`), `ReplayStateSetter` (`GLR1` flat binary + `tools/prepare_replays.py`), extra fused rewards (`air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `save_boost`, `demo`, `zero_sum`, `team_spirit`), configurable sized/LayerNorm networks, dynamic `config.json` with strict C++ clamp/hot-reload, rich reward-invariant `metrics.jsonl`, `tools/supervisor.py` (cooldown + auto-rollback, dry-run/rule/LLM), Linux presets + POSIX sockets + `device_id` + optional NCCL multi-GPU (`--rank/--local-rank/--world-size`). **Phase 5A** (on top of `v1.1.0`) adds SiLU/GELU activations, explicit policy/critic widths (`--hidden-dims`/`--critic-dims`), width-preserving residual blocks (`--residual`), PPO LR schedules (`--lr-schedule constant|linear|cosine`, `--lr-final`), separate policy/critic/shared-head LRs and `--freeze-policy-updates`, 3 new mechanical curriculum setters (13 mutators total), always-on device-side freestyle detectors + 9 `metrics.jsonl` keys, opt-in deterministic 100-episode guard evaluation (`--guard-eval`) with `guard_*` metrics, and supervisor guard rollback (`--rollback-guard-drop`, default >15% relative drop). Defaults stay checkpoint-compatible (`256x256` Tanh, `residual=false`, constant LR). On NVIDIA GeForce RTX 5060 (`sm_120`):
 > - **Rollout Throughput (`gigalearn_cuda_bench`, `N=4096`, `tick_skip=8`, `--cuda-graph`):** **`5,569,308` env/s** (`11.14M` agent/s, `44.55M` ticks/s) in `1v1` (**`3.53x`** vs `RLGym-CUDA` eager, **`1.10x`** vs `RLGym-CUDA` 3-segment graph) and **`2,572,706` env/s** (`10.29M` agent/s) in `2v2` (**`1.72x`** vs `RLGym-CUDA` eager, **`1.02x`** vs `RLGym-CUDA` 3-segment graph).
 > - **Pure-GPU PPO (`gigalearn_cuda_train`):** **`609,354` overall agent/s** (`34.416 s`, `26,126` goals, **`2,055,380` `sps_env`**) in `1v0` (`20.97M` steps) with `--cuda-graph --amp bf16` (**~3.21x** faster than `RLGym-CUDA`'s `~180k–190k` agent/s in `123 s`), and **`628,548` overall agent/s** (`13.346 s`, `737,701` peak `sps_train`) in `1v1` (`8.39M` steps) with `--cuda-graph` (**~3.31x** vs `RLGym-CUDA`), with flat VRAM (`55.2 MiB` / `63.8 MiB`) and `0 NaN/Inf`.
 > - **Linux/multi-GPU note:** Linux presets (default `sm_89`; override `CMAKE_CUDA_ARCHITECTURES` for other GPU architectures) and NCCL paths are compile-verified in hosted Linux CI; run `ctest` on the target machine before long runs. See [docs/DEPLOY_LINUX_MULTIGPU.md](docs/DEPLOY_LINUX_MULTIGPU.md).
@@ -35,7 +35,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. Physics Engine** | [`RocketSim`](../RocketSim) (`rocketsim-cuda` `v0.1.10`) | C++20 + CUDA SoA physics (`SimContext`, Soccar 1v0–3v3, 4-wheel suspension, boost pads, `GameEventTracker`, goal-mouth SDF fix in `0.1.10`) | Multi-arena GPU stepping + zero-copy device pointers |
 | **2. Python RL Layer** | [`RLGym-CUDA`](../RLGym-CUDA) (`rlgym-cuda` `v0.2.0`) | Python `3.14` + PyTorch `2.11.0+cu128` zero-copy DLPack wrapper matching `RLGym v2` | Up to **`5.08M` env/s** (`1v1`, 3-segment CUDA Graphs) and **`~180k–190k` agent/s** end-to-end PPO (`1v0`, RTX 5060) |
-| **3. Native C++ Trainer** | **`GigaLearn-CUDA`** (`v1.1.0`, SSL Harness) | Native C++20 + CUDA `13.4` + LibTorch `2.16.0+cu134` zero-copy PPO engine directly consuming `SimContext` SoA pointers without Python | **`5.57M` env/s** (`1v1`, `11.14M` agent/s) monolithic CUDA Graph rollout; **`609k` overall agent/s** (`1v0`, `26,126` goals in `34.4 s`) & **`629k` overall agent/s** (`1v1`) PPO on RTX 5060 (`sm_120`); CTest `4/4` (`TORCH=OFF`) & `6/6` (`TORCH=ON`) passing; `pytest tests/python` `13/13` |
+| **3. Native C++ Trainer** | **`GigaLearn-CUDA`** (`v1.1.0` + Phase 5A) | Native C++20 + CUDA `13.4` + LibTorch `2.16.0+cu134` zero-copy PPO engine directly consuming `SimContext` SoA pointers without Python | **`5.57M` env/s** (`1v1`, `11.14M` agent/s) monolithic CUDA Graph rollout; **`609k` overall agent/s** (`1v0`, `26,126` goals in `34.4 s`) & **`629k` overall agent/s** (`1v1`) PPO on RTX 5060 (`sm_120`); CTest `5/5` (`TORCH=OFF`) & `8/8` (`TORCH=ON`) passing; `pytest tests/python` `20/20` |
 
 ### Reference Oracles (Strictly Read-Only)
 
@@ -117,18 +117,72 @@ python tools\prepare_replays.py --generate-synthetic 4000 --mode 1v1 --output sy
 python -m pytest tests\python -q
 ```
 
-CTest: `4/4` (`TORCH=OFF`, adds `gigalearn_cuda_phase4`) and `6/6` (`TORCH=ON`, adds `gigalearn_cuda_phase4_torch`); `pytest tests/python` `13/13` (includes rrrocket real-replay extraction).
+Phase 4 baseline: CTest `4/4` (`TORCH=OFF`, adds `gigalearn_cuda_phase4`) and `6/6` (`TORCH=ON`, adds `gigalearn_cuda_phase4_torch`); `pytest tests/python` `13/13` (includes rrrocket real-replay extraction). Current Phase 5A totals are `5/5`, `8/8`, and `20/20` (below).
 
 ---
 
-## Release `v1.1.0` & CTest Summary
+## Phase 5A (`v1.1.0` + Phase 5A) - Freestyle Architecture, Device Detectors, Guard Eval & Supervisor
+
+- **Network architecture (`--activation`, `--hidden-dims`/`--critic-dims`, `--residual`, `--layer-norm`):**
+  - Activations `relu|leaky_relu|tanh|sigmoid|silu|gelu` (default `tanh`). Explicit hidden widths via `--hidden-dims 1024,1024,512,512` (policy) and `--critic-dims ...` (default = policy dims); legacy `--hidden-dim`/`--layers` remain (`256x256` default).
+  - `--residual` wraps hidden layers after the first whose input width equals their output width as `y = x + Act(LayerNorm?(Linear(x)))`; the first layer and width-changing layers stay `Linear -> [LayerNorm] -> Act`. With `--residual` off, the legacy `Sequential` layout is unchanged, so existing checkpoints load with identical parity.
+  - Topology (`policy_layer_sizes`, `critic_layer_sizes`, `activation`, `add_layer_norm`, `residual`, `has_shared_head`, `shared_head_layers`) is saved in `TRAIN_STATE.json` and validated on resume/rollback.
+- **PPO schedules, separate LRs & policy freeze:** `--lr-schedule constant|linear|cosine` (default `constant`), `--lr-final <lr>` (default = base LR), `--policy-lr`, `--critic-lr`, `--shared-head-lr`, and `--freeze-policy-updates N` (first `N` updates step only the critic; policy/shared-head weights stay frozen for BC→RL warmup). Schedule progress is `global_steps_before_update / total_steps`; per-model effective LR = base LR × schedule factor; `lr_policy` / `lr_critic` are emitted in `metrics.jsonl`. `lr_schedule`, `lr_final`, per-model base LRs, `freeze_policy_updates` and `policy_frozen_remaining` persist in `TRAIN_STATE.json`; `ppo.policy_lr`/`ppo.critic_lr`/`ppo.shared_head_lr` hot-reload from `config.json` while schedule and freeze are structural (old checkpoints default to `constant`, `residual=false`, `policy_frozen_remaining=freeze_policy_updates`).
+- **13 GPU curriculum state setters:** existing 10 (`KickoffState`, `FuzzedKickoffState`, `RandomState`, `ShotStrikerState`, `SaveDefenseState`, `AerialState`, `AirDribbleSetupState`, `DoubleTapSetupState`, `WallPlayState`, `ReplayState`) plus `WallAirDribbleState` (`wall_air_dribble`), `BackboardDoubleTapState` (`backboard_double_tap`) and `HoodFlickMustyState` (`hood_flick_musty`). `kNumMutators=13`; weights clamp to `[0, 100]` (all-zero falls back to `kickoff=1`) and are sampled on-device with Philox under `--state-setter weighted`; `PackedDynamicConfig::mutator_weights[13]` stays trivially copyable/standard layout for NCCL. Legacy weight indices `0..9` are unchanged; weight indices `10..12` map to enum values `11..13` (enum `10` is `WeightedCurriculum`). Geometry ranges (device RNG, team/side mirrored):
+
+| Setter (weight key, enum) | Setup geometry / ranges |
+| :--- | :--- |
+| `WallAirDribbleState` (`wall_air_dribble`, `11`) | Attacker on the side wall: `z ∈ [240, 650]`, `y ∈ [-2500, 2500]`, 17 uu off `|x| = 4096`; ball `185–250` uu ahead/above off the wall with tangent speed `450–900` and wall-away `150–450` uu/s; car along-wall `450–1100` / away `0–150` uu/s, boost `70–100`. |
+| `BackboardDoubleTapState` (`backboard_double_tap`, `12`) | Ball `x ∈ [-650, 650]`, `|y| ∈ [4200, 4700]`, `z ∈ [760, 1350]`, timed to reach the backboard (`|y| = 5028.75`) in `0.62–1.15 s` at `z_hit ∈ [800, 1300]`; attacker airborne `550–1000` uu toward midfield of the ball, `z ∈ [320, 740]`, boost `60–100`, chase y-speed capped at `30–60%` of the ball's. |
+| `HoodFlickMustyState` (`hood_flick_musty`, `13`) | Attacker `x ∈ [-3000, 3000]`, `y = dir_y · [400, 3300]`, speed `600–1300` uu/s toward the opponent goal, left/right yaw bias, 25% slightly airborne (`z 22–55`) else grounded; ball over the hood at local `(fwd 35–60, right 5–22, up 133.5–142)` (center distance ~`137–156` uu, no initial hitbox overlap), boost `55–100`. |
+
+- **Device-side freestyle detectors (`mechanic_detector.cuh/.cu`):** always-on inside `GpuEnvSet::step_core()` with fixed-address POD state and 10 `uint64_t` counters allocated once (no host copies/syncs in the hot path; block-reduced order-independent atomics; CUDA-Graph safe; `reset_masked()` clears only masked env/car state; host reads via `GpuEnvSet::read_mechanic_counters()` only at update/eval boundaries). Detection granularity is one agent step (`tick_skip` physics ticks; 120 ticks = 1 s):
+  - `air_dribble_events` — exact wrt provided state at agent-step granularity: `≥3` consecutive qualifying touches (`delta_touches > 0` by an airborne car, ball `z ≥ 250`, gaps `≤ 1.25 s` / 150 ticks); streak resets on ground, ball `z < 250`, or gap timeout; emits once at streak 3.
+  - `flip_reset_events` — flag-transition detector, exact given RocketSim semantics (`CarStateSoA` has no dedicated wheel-ball contact field; RocketSim resets jump/flip flags when `≥3` wheel raycasts contact a surface or the ball): airborne car + touch + ball `z ≥ 250` + prior used jump/flip flags restored on the current step; `0.5 s` / 60-tick cooldown. Limitation: on the contact tick `is_on_ground` may read `1`, so car center `z > 120` also qualifies as airborne; ground/wall landings below `120` are not counted.
+  - `double_tap_events` / `double_tap_goals` — deterministic same-car state machine: aerial touch → backboard contact (`|y| ≥ 4300`, `z > 650` with velocity toward/reversal or hard `|y| ≥ 4900`) → second aerial touch within `3.0 s`; `2.0 s` follow-up goal window (goal by the same team) and `0.5 s` cooldown.
+  - `musty_flick_events` — documented heuristic: touch within `220` uu, flipping/`has_flipped`, inverted/tilted geometry (`up.z ≤ 0.35` or `dot(up, ball-car) ≤ 0.25`), ball `|Δv| ≥ 550` uu/s with `Δv.z ≥ 150` or `dot(Δv, forward) ≤ -150`, `0.75 s` / 90-tick cooldown.
+  - `air_time_pct` = `100 × airborne agent-steps / total_agent_steps`; `spin_without_touch_pct` = `100 × airborne spinning agent-steps (|ang_vel| ≥ 2.5 rad/s, no touch in last 1.0 s) / total_agent_steps` (anti-reward-hacking; never-touched cars count immediately).
+  - `mechanical_goals` / `mechanical_goal_pct` (SSLR) — goals (rising edge of `arena.is_goal`) whose scoring team emitted any mechanical event in the trailing `5.0 s` / 600-tick window; `pct = 100 × mechanical_goals / total_goals`. No new reward terms in 5A (detectors/telemetry only; reward integration deferred to Phase 5C).
+- **`metrics.jsonl` keys:** the existing reward-invariant keys remain (`lr_policy` and `lr_critic` are added to that set), plus 9 freestyle keys emitted on every row: `air_dribble_events`, `flip_reset_events`, `double_tap_events`, `double_tap_goals`, `musty_flick_events`, `mechanical_goals`, `mechanical_goal_pct`, `air_time_pct`, `spin_without_touch_pct`. When guard eval runs on an update, `guard_*` keys are appended on that row only: `guard_winrate`, `guard_air_dribble_per_min`, `guard_flip_reset_per_min`, `guard_double_tap_per_min`, `guard_musty_per_min`, `guard_mechanical_goal_pct`, `guard_freestyle_score`, `guard_episodes`. Full schema: [docs/CONFIG_SCHEMA.md](docs/CONFIG_SCHEMA.md).
+- **Deterministic guard eval (`--guard-eval`, opt-in, zero cost when off):** disabled by default (no isolated env/anchor is constructed and no `guard_*` keys are written). Flags: `--guard-interval 50`, `--guard-episodes 100`, `--guard-envs 64` (effective `min(envs, episodes)`), `--guard-step-timeout 20.0`, `--guard-anchor initial|best|checkpoint` (default `initial`). Uses an isolated `GpuEnvSet` (`FuzzedKickoffState`, goal/timeout terminals, default reward, env seed `base_seed ^ 0x5D5D5D5D9E3779B9`) re-seeded before every evaluation with `base_seed ^ 0xABCDEF0123456789` + `reset()`; deterministic argmax inference for current and frozen anchor policies; balanced team assignment by env parity; exactly `guard_episodes` completed episodes. Formulas: `guard_winrate = (wins + 0.5×draws)/episodes`; `sim_minutes = steps × effective_envs × tick_skip × DELTA_TIME / 60`; `guard_*_per_min = events / sim_minutes`; `guard_mechanical_goal_pct = 100 × mechanical_goals / total_goals`; `guard_freestyle_score = weighted_mean(4 rates) + bonus × (guard_mechanical_goal_pct/100)` with defaults all weights `1.0` and bonus `1.0`. The frozen anchor (`shared_head` + `policy`, no grads, eval mode) persists at `<ckpt>/guard_anchor/POLICY.pt` (+ `SHARED_HEAD.pt`); `guard_updates_since_eval` and `guard_last_eval_update` persist in `TRAIN_STATE.json` (old checkpoints default to `0`).
+- **Supervisor guard rollback & LLM prompt:** `tools/supervisor.py` reads freestyle and `guard_*` metrics, clamps the 3 new mutator weights and `ppo.policy_lr/critic_lr/shared_head_lr`, and snapshots `pre_edit_guard_winrate` / `pre_edit_guard_freestyle_score` / `pre_edit_guard_metrics` on each edit (`pending_evaluation=true`). A valid guard row after the edit with a relative drop strictly greater than `--rollback-guard-drop` (default `0.15` = 15%) in either `guard_winrate` or `guard_freestyle_score` triggers auto-rollback (restores previous config, writes `rollback_request.json`, logs `decision_log.md`); missing/invalid/`guard_episodes <= 0` rows are ignored. `nan_count > 0` and ELO-drop triggers remain active; `--dry-run` never mutates files. LLM mode prompt/schema: [docs/SUPERVISOR_PROMPT.md](docs/SUPERVISOR_PROMPT.md).
+
+```powershell
+# Prepare a writable config for the Phase 5A smoke run
+New-Item -ItemType Directory -Force build\runs\phase5a_smoke | Out-Null
+Copy-Item docs\example_config.json build\runs\phase5a_smoke\config.json -Force
+
+# 2v2 Phase 5A smoke: variable dims, SiLU + residual + LayerNorm, cosine LR, separate LRs, 1-update policy freeze,
+# CUDA Graph + BF16, weighted 13-mutator curriculum, 4-episode guard eval
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe `
+  --mode 2v2 --num-envs 128 --rollout-steps 16 --total-steps 524288 --minibatch-size 4096 --epochs 1 `
+  --hidden-dims 1024,1024,512,512 --activation silu --residual --layer-norm `
+  --lr-schedule cosine --lr-final 5e-5 --policy-lr 1e-4 --critic-lr 3e-4 --freeze-policy-updates 1 `
+  --cuda-graph --amp bf16 --state-setter weighted --config build\runs\phase5a_smoke\config.json `
+  --metrics-file build\runs\phase5a_smoke\metrics.jsonl --guard-eval --guard-interval 1 --guard-episodes 4 --guard-envs 16
+
+# Guard anchor modes: --guard-anchor initial (default), checkpoint (snapshot from loaded/rolled-back
+# checkpoint policy), or best (refresh anchor when a new best checkpoint is saved); e.g. add:
+#   --guard-anchor checkpoint
+
+# Supervisor with guard rollback threshold (relative drop > 0.15 in guard_winrate or guard_freestyle_score)
+python tools\supervisor.py --mode rule --rollback-guard-drop 0.15 `
+  --metrics build\runs\phase5a_smoke\metrics.jsonl --config build\runs\phase5a_smoke\config.json `
+  --save-dir build\runs\phase5a_smoke
+```
+
+---
+
+## Release `v1.1.0` + Phase 5A & CTest Summary
 
 Verified on `NVIDIA GeForce RTX 5060` (`sm_120`, Driver `621.24`, CUDA `13.4`, VS `18.9.2`, LibTorch `2.16.0+cu134`):
 
 | Preset | `GIGALEARN_ENABLE_TORCH` | CTest Result | Covered Suites |
 | :--- | :---: | :---: | :--- |
-| **`win-x64-ninja-release`** | `OFF` | **`4 / 4` PASS** | `gigalearn_cuda_smoke` (`v1.1.0`), `gigalearn_cuda_parity` (`7` tests incl. CUDA Graph parity), `gigalearn_cuda_phase4` (curriculum/replay/reward/config tests), `gigalearn_cuda_vis_test` (UDP loopback JSON/pad-order/quaternion test) |
-| **`win-x64-ninja-release-torch`** | `ON` | **`6 / 6` PASS** | All `4` core suites + `gigalearn_cuda_torch_test` (**`9` torch integration tests** incl. CUDA Graph smoke, `bf16`/`fp16` AMP smoke, `PolicyVersionManager` & ELO) + `gigalearn_cuda_phase4_torch` (configurable network, hot-reload, distributed no-op) |
+| **`win-x64-ninja-release`** | `OFF` | **`5 / 5` PASS** | `gigalearn_cuda_smoke` (`v1.1.0` + Phase 5A), `gigalearn_cuda_parity` (`7` tests incl. CUDA Graph parity), `gigalearn_cuda_phase4` (curriculum/replay/reward/config tests), `gigalearn_cuda_phase5` (`12` setter tests + `10` detector tests: geometry, determinism, masked reset, weighted curriculum, `PackedDynamicConfig`, CUDA Graph parity), `gigalearn_cuda_vis_test` (UDP loopback JSON/pad-order/quaternion test) |
+| **`win-x64-ninja-release-torch`** | `ON` | **`8 / 8` PASS** | All `5` core suites + `gigalearn_cuda_torch_test` (**`9` torch integration tests** incl. CUDA Graph smoke, `bf16`/`fp16` AMP smoke, `PolicyVersionManager` & ELO) + `gigalearn_cuda_phase4_torch` (configurable network, hot-reload, distributed no-op) + `gigalearn_cuda_phase5_torch` (**`9` Phase 5A tests**: SiLU/GELU, variable dims/ModelSet, residual + checkpoint round-trip, LR schedule helpers/validation, policy freeze, phase 5 end-to-end, guard eval validation, guard determinism/anchor persistence, learner guard eval end-to-end) |
+
+`pytest tests\python -q`: `20/20` (config/supervisor guardrails + new mutator/PPO fields, guard rollback on winrate/freestyle drops, threshold/absent/invalid guard cases, dry-run guard rollback, LLM prompt/mock, replay preparation).
 
 ---
 
@@ -157,7 +211,7 @@ Enter-VsDevShell -VsInstallPath "C:\Program Files (x86)\Microsoft Visual Studio\
 # 2. Enter repository root
 Set-Location C:\Users\Choosen\Documents\Estudo-Executor\GigaLearn-CUDA
 
-# 3A. Preset 1 (GIGALEARN_ENABLE_TORCH=OFF): smoke + parity + vis_test + rollout bench
+# 3A. Preset 1 (GIGALEARN_ENABLE_TORCH=OFF): smoke + parity + phase4 + phase5 + vis_test + rollout bench
 cmake --preset win-x64-ninja-release
 if ($LASTEXITCODE -ne 0) { throw "CMake configure (OFF) failed" }
 cmake --build --preset win-x64-ninja-release
@@ -166,7 +220,7 @@ ctest --preset win-x64-ninja-release --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw "CTest (OFF) failed" }
 
 # 3B. Preset 2 (GIGALEARN_ENABLE_TORCH=ON, CMAKE_PREFIX_PATH=C:/libtorch-cu134):
-#     smoke + parity + vis_test + torch_integration + PPO trainer
+#     smoke + parity + phase4/phase5 core + vis_test + torch/phase4/phase5 torch + PPO trainer
 cmake --preset win-x64-ninja-release-torch
 if ($LASTEXITCODE -ne 0) { throw "CMake configure (TORCH) failed" }
 cmake --build --preset win-x64-ninja-release-torch
@@ -216,7 +270,7 @@ GigaLearn-CUDA/
 ├── .gitattributes
 ├── .gitignore
 ├── AGENTS.md                      # AI engineering rules, invariants, PowerShell 5.1 commands
-├── CMakeLists.txt                 # C++20/CUDA 20 build (v1.1.0), RocketSim::CUDA & LibTorch targets
+├── CMakeLists.txt                 # C++20/CUDA build (v1.1.0 + Phase 5A), RocketSim::CUDA & LibTorch targets
 ├── CMakePresets.json              # win-x64-ninja-release & win-x64-ninja-release-torch presets
 ├── GEMINI.md                      # Antigravity entrypoint & progressive skill disclosure index
 ├── LICENSE                        # MIT License
@@ -225,52 +279,75 @@ GigaLearn-CUDA/
 ├── benchmarks/
 │   └── bench_rollout.cu           # gigalearn_cuda_bench rollout benchmark (eager & --cuda-graph)
 ├── docs/
-│   ├── ARCHITECTURE_MAPPING.md    # Verified 1:1 symbol map: GigaLearn-Original <-> RocketSim-CUDA
-│   ├── BENCHMARKS.md              # Phase 1–3 rollout, PPO, AMP, self-play & sanitizer results
-│   ├── DECISIONS.md               # ADRs (ADR-001..ADR-007 covering Phase 0 through v1.0.0)
+│   ├── ARCHITECTURE_MAPPING.md    # Verified 1:1 symbol map: GigaLearn-Original <-> RocketSim-CUDA + Phase 5A modules
+│   ├── BENCHMARKS.md              # Phase 1–4 results + Phase 5A regression notes/results + sanitizer evidence
+│   ├── CONFIG_SCHEMA.md           # config.json schema, CLI/PPO options, metrics.jsonl, guard eval, GLR1
+│   ├── DECISIONS.md               # ADRs (ADR-001..ADR-009 covering Phase 0 through Phase 5A)
+│   ├── DEPLOY_LINUX_MULTIGPU.md   # Linux/NVIDIA multi-GPU deployment, NCCL & supervisor guide
 │   ├── ENVIRONMENT.md             # Audited toolchain, LibTorch 2.16+cu134, CMake presets & DLLs
-│   └── SKILLS.md                  # 1:1 inventory of all 18 installed skills
+│   ├── SKILLS.md                  # 1:1 inventory of all 18 installed skills
+│   ├── SUPERVISOR_PROMPT.md       # LLM supervisor prompt, PARAM_BOUNDS & JSON response schema
+│   └── example_config.json        # Schema-compatible sample dynamic config (incl. Phase 5A keys)
 ├── include/gigalearn_cuda/
 │   ├── action_parser.cuh          # DefaultAction 90x8 table, masks, and gather/zero kernels
 │   ├── common.cuh                 # Constants, pad permutations, CudaStream, CudaGraphHandle, DeviceBuffer RAII
-│   ├── env_set.cuh                # GpuEnvSet zero-copy rollout orchestrator (eager & graphed)
+│   ├── config.hpp                 # DynamicConfig, clamping/serialization & NCCL PackedDynamicConfig
+│   ├── distributed.hpp            # Optional NCCL multi-GPU context (no-op when disabled)
+│   ├── env_set.cuh                # GpuEnvSet zero-copy rollout orchestrator + mechanic telemetry API
 │   ├── experience_buffer.hpp      # Pre-allocated VRAM ExperienceBuffer, active-batch views & randperm
 │   ├── gae.hpp                    # LibTorch GAE::compute_cuda wrapper
 │   ├── gae_kernel.cuh             # Pure-CUDA GAE reverse-scan kernel launcher
 │   ├── learner.hpp                # LearnerConfig, TrainSummary & Learner orchestrator
-│   ├── models.hpp                 # Model, ModelSet, CudaAutocastGuard, masked categorical & grad clip
+│   ├── mechanic_detector.cuh      # Phase 5A device-side freestyle detectors, state & counters
+│   ├── models.hpp                 # Model, ModelSet, SiLU/GELU, residual blocks, AMP, masked categorical
 │   ├── obs_builder.cuh            # DefaultObs & DefaultObsPadded GPU observation kernels
-│   ├── policy_version_manager.hpp # GPU PolicyVersionManager, SkillRating & self-play/ELO evaluator
-│   ├── ppo_learner.hpp            # PPOLearnerConfig, AmpMode, CudaGradScaler & PPOLearner
+│   ├── policy_version_manager.hpp # Self-play/ELO + GuardEvalConfig/GuardEvalResult & anchor persistence
+│   ├── ppo_learner.hpp            # PPOLearnerConfig, LR schedules, policy freeze, AmpMode & PPOLearner
+│   ├── replay_setter.cuh          # ReplayStateSetter GLR1 device view & bucket weights
 │   ├── rocketsimvis_sender.hpp    # Native C++ Winsock2 RocketSimVis UDP sender (zero pybind11)
 │   ├── runtime_probe.cuh          # RuntimeProbeResult & probe_runtime() public interface
-│   ├── state_setter.cuh           # KickoffState, FuzzedKickoffState & RandomState GPU mutators
-│   ├── terminal_reward.cuh        # Terminal conditions & fused 7-term ZeroSum reward kernels
+│   ├── state_setter.cuh           # 13 GPU curriculum mutators, MutatorWeights & Philox RNG init
+│   ├── terminal_reward.cuh        # Terminal conditions & fused reward kernels
 │   ├── torch_env_view.hpp         # Zero-copy torch::from_blob & CUDAStream bridge
 │   ├── version.hpp                # Version macros and constexpr constants (1.1.0)
 │   ├── welford_kernel.cuh         # Pure-CUDA scalar & batched Welford (host & device-count) launchers
 │   └── welford_stat.hpp           # GPU WelfordStat & BatchedWelfordStat wrappers
 ├── src/
 │   ├── action_parser.cu           # DefaultAction __constant__ tables & CUDA kernels
-│   ├── env_set.cu                 # GpuEnvSet lifecycle, step(), reset_masked(), step_and_reset_graphed()
+│   ├── config.cpp                 # Dynamic JSON parse/clamp, packed config & structural mismatch checks
+│   ├── distributed.cpp            # NCCL broadcast helpers (no-op without NCCL)
+│   ├── env_set.cu                 # GpuEnvSet lifecycle, step/reset hooks, detector telemetry buffers
 │   ├── experience_buffer.cpp      # Static VRAM ExperienceBuffer & GPU minibatch indexing
 │   ├── gae.cpp                    # Tensor validation & CUDA GAE dispatch
 │   ├── gae_kernel.cu              # Coalesced reverse-scan GAE CUDA kernel
-│   ├── learner.cpp                # Eager/graphed rollout + GAE + PPO + self-play/ELO + vis loop
-│   ├── models.cpp                 # MLP builders, orthogonal init, CudaAutocastGuard, save/load, grad clip
+│   ├── mechanic_detector.cu       # Device-side freestyle detectors & block-reduced counter kernel
+│   ├── learner.cpp                # Rollout + GAE + PPO + LR schedule/freeze + self-play/ELO + guard eval
+│   ├── models.cpp                 # MLP builders (SiLU/GELU, residual), init, AMP, save/load, grad clip
 │   ├── obs_builder.cu             # DefaultObs / DefaultObsPadded CUDA kernels
-│   ├── policy_version_manager.cpp # Frozen checkpoint snapshots, GPU matchmaking & ELO evaluation
-│   ├── ppo_learner.cpp            # Pure-GPU PPO update with AMP & GPU CudaGradScaler
+│   ├── policy_version_manager.cpp # Snapshots, ELO + isolated deterministic guard eval & anchor save/load
+│   ├── ppo_learner.cpp            # Pure-GPU PPO update with AMP, LR schedule helpers & policy freeze
+│   ├── replay_setter.cu           # GLR1 replay state setter kernel & upload
 │   ├── rocketsimvis_sender.cpp    # Winsock2 UDP socket & single-env RocketSimVis JSON serializer
 │   ├── runtime_probe.cu           # CUDA device query + live SimContext(4, 2, stream) probe
-│   ├── state_setter.cu            # Philox RNG init & GPU state-setter kernels
+│   ├── state_setter.cu            # Philox RNG init, 13 GPU mutators & weighted curriculum selector
 │   ├── terminal_reward.cu         # Event deltas, terminal conditions & fused reward kernel
 │   ├── torch_env_view.cpp         # External CUDAStream binding & from_blob views
-│   ├── train_main.cpp             # gigalearn_cuda_train CLI (--cuda-graph, --amp, --self-play, --elo, --render-env)
+│   ├── train_main.cpp             # gigalearn_cuda_train CLI (network/PPO/guard/amp/graph/self-play/render)
 │   ├── welford_kernel.cu          # Chan's parallel Welford CUDA kernels & device-indexed store helpers
 │   └── welford_stat.cpp           # GPU WelfordStat / BatchedWelfordStat & JSON persistence
+├── tools/
+│   ├── prepare_replays.py         # Replay (.replay/.npy/.npz/synthetic) -> GLR1 converter
+│   ├── setup_linux_server.sh      # One-command Linux server setup
+│   └── supervisor.py              # Dynamic-config supervisor (rule/LLM/dry-run) + guard rollback
 └── tests/
+    ├── phase5_detectors.cu        # Synthetic detector/telemetry tests (compiled into gigalearn_cuda_phase5)
+    ├── phase5_setters.cu          # Phase 5A setter/config/packed/CUDA-Graph tests (gigalearn_cuda_phase5)
+    ├── python/test_tools.py       # pytest suite (20 tests: supervisor, guard rollback, replays)
     ├── test_parity.cu             # CTest gigalearn_cuda_parity (7 differential & CUDA Graph suites)
+    ├── test_phase4.cu             # CTest gigalearn_cuda_phase4 (curriculum/replay/reward/config)
+    ├── test_phase4_torch.cpp      # CTest gigalearn_cuda_phase4_torch (network/hot-reload/distributed)
+    ├── test_phase5.cu             # CTest gigalearn_cuda_phase5 driver (setters + detectors)
+    ├── test_phase5_torch.cpp      # CTest gigalearn_cuda_phase5_torch (9 Phase 5A LibTorch/guard tests)
     ├── test_smoke.cu              # CTest gigalearn_cuda_smoke executable
     ├── test_torch_integration.cpp # CTest gigalearn_cuda_torch_test (9 LibTorch/PPO/Graph/AMP/ELO tests)
     └── test_vis_sender.cpp        # CTest gigalearn_cuda_vis_test (UDP loopback & JSON schema verification)
@@ -280,12 +357,14 @@ GigaLearn-CUDA/
 
 ## Documentation
 
-- **[Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** - Verified Phase 1-3 rollout (`1v1`, `2v2`) and PPO training (`1v0`, `1v1`, `--cuda-graph`, `--amp bf16|fp16`, `--self-play --elo`) plus Phase 4 curriculum validation on RTX 5060, `compute-sanitizer` Windows host evidence, comparison against `RLGym-CUDA`, and reproducible PowerShell 5.1 commands.
-- **[Config Schema (`docs/CONFIG_SCHEMA.md`)](docs/CONFIG_SCHEMA.md)** - `config.json` fields, clamp ranges, `metrics.jsonl` and `GLR1` replay format.
+- **[Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** - Verified Phase 1-4 rollout (`1v1`, `2v2`) and PPO training (`1v0`, `1v1`, `--cuda-graph`, `--amp bf16|fp16`, `--self-play --elo`) plus Phase 4 curriculum/live-supervisor validation, `compute-sanitizer` Windows host evidence, comparison against `RLGym-CUDA`, Phase 5A detector-regression benchmarks (side-by-side baseline vs Phase 5A) and smoke/regression results, and reproducible PowerShell 5.1 commands.
+- **[Config Schema (`docs/CONFIG_SCHEMA.md`)](docs/CONFIG_SCHEMA.md)** - `config.json` fields, clamp ranges, network/PPO CLI options, `metrics.jsonl` keys, freestyle detectors, guard eval, and `GLR1` replay format.
+- **[Supervisor LLM Prompt (`docs/SUPERVISOR_PROMPT.md`)](docs/SUPERVISOR_PROMPT.md)** - LLM mode prompt template, allowed `PARAM_BOUNDS`, JSON response schema, guard-rollback interaction, and prohibited actions.
+- **[Example Config (`docs/example_config.json`)](docs/example_config.json)** - Schema-compatible sample dynamic config including the Phase 5A mutator and PPO LR keys.
 - **[Linux Multi-GPU Deploy (`docs/DEPLOY_LINUX_MULTIGPU.md`)](docs/DEPLOY_LINUX_MULTIGPU.md)** - Linux (Ubuntu 22.04/24.04), 1..N NVIDIA GPUs, LibTorch CUDA 13.4, NCCL, supervisor, and `tools/setup_linux_server.sh`.
 - **[Environment & Toolchain Audit (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)** — Verified MSVC/CUDA/CMake/Ninja/RTX 5060 versions, standalone `2.16.0+cu134` LibTorch setup, `RLGym-CUDA\.venv` CUDA 12.8 ABI incompatibility analysis, CMake target isolation, and `RocketSim-CUDA` consumption details.
-- **[Architecture & Symbol Mapping (`docs/ARCHITECTURE_MAPPING.md`)](docs/ARCHITECTURE_MAPPING.md)** — Symbol-verified 1:1 mapping from `GigaLearn-Original` (`GGL` and `RLGC`) to `RocketSim-CUDA` SoA pointers (`SimContext`, `BallStateSoA`, `CarStateSoA`, `ArenaStateSoA`, `CarControlsSoA`, `GameEventTracker*`) and `RLGym-CUDA` GPU lessons.
-- **[Architecture Decision Records (`docs/DECISIONS.md`)](docs/DECISIONS.md)** — ADRs (`ADR-001` through `ADR-007`) covering the C++20/CUDA/LibTorch stack, `RocketSim-CUDA` integration, caller-owned `cudaStream_t`, monolithic CUDA Graph capture, mixed-precision `bf16`/`fp16`, and native `RocketSimVis` + `PolicyVersionManager`.
+- **[Architecture & Symbol Mapping (`docs/ARCHITECTURE_MAPPING.md`)](docs/ARCHITECTURE_MAPPING.md)** — Symbol-verified 1:1 mapping from `GigaLearn-Original` (`GGL` and `RLGC`) to `RocketSim-CUDA` SoA pointers (`SimContext`, `BallStateSoA`, `CarStateSoA`, `ArenaStateSoA`, `CarControlsSoA`, `GameEventTracker*`), `RLGym-CUDA` GPU lessons, and Phase 5A modules (detectors, guard eval, models/PPO, 13 mutators, packed config).
+- **[Architecture Decision Records (`docs/DECISIONS.md`)](docs/DECISIONS.md)** — ADRs (`ADR-001` through `ADR-009`) covering the C++20/CUDA/LibTorch stack, `RocketSim-CUDA` integration, caller-owned `cudaStream_t`, monolithic CUDA Graph capture, mixed-precision `bf16`/`fp16`, native `RocketSimVis` + `PolicyVersionManager`, Phase 5A freestyle/detector/guard/supervisor decisions, and RLBot-CUDA bridge compatibility.
 - **[Project-Scoped Skills Inventory (`docs/SKILLS.md`)](docs/SKILLS.md)** — 1:1 inventory of all 18 skills in `.agents/skills/` and `skills-lock.json`.
 
 ---

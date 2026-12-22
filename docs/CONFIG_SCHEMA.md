@@ -30,7 +30,7 @@ Every section and key is optional. Missing keys keep the previous/default value.
 | Section | Key | Default | Clamp range |
 | :--- | :--- | :--- | :--- |
 | root | `version` | `1` | integer; increment to force a reload (reported as `active_config_version`) |
-| `mutator_weights` | `kickoff`, `fuzzed_kickoff`, `random`, `shot_striker`, `save_defense`, `aerial`, `air_dribble`, `double_tap`, `wall_play`, `replay` | `kickoff=1`, rest `0` | `[0, 100]`; all-zero falls back to `kickoff=1` |
+| `mutator_weights` | `kickoff`, `fuzzed_kickoff`, `random`, `shot_striker`, `save_defense`, `aerial`, `air_dribble`, `double_tap`, `wall_play`, `replay`, `wall_air_dribble`, `backboard_double_tap`, `hood_flick_musty` | `kickoff=1`, rest `0` | `[0, 100]`; all-zero falls back to `kickoff=1` |
 | `replay_bucket_weights` | `ground`, `aerial`, `wall`, `save`, `pre_goal` | `0.2/0.25/0.2/0.2/0.15` | `[0, 100]` |
 | `reward_weights` | `goal`, `touch`, `shot`, `save`, `assist`, `velocity_ball_to_goal`, `velocity_player_to_ball`, `align_ball_goal`, `air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `save_boost`, `demo` | see header | `[0, 100]` (velocity terms see `config.cpp`) |
 | | `concede_scale`, `demoed_scale` | `-1`, `0` | `[-10, 10]` |
@@ -38,6 +38,7 @@ Every section and key is optional. Missing keys keep the previous/default value.
 | | `team_spirit` | `0` | `[0, 1]`; blends own reward with team average |
 | | `opponent_scale` | `1` | `[0, 2]` |
 | `ppo` | `lr` | `3e-4` | `[1e-6, 1e-2]` |
+| | `policy_lr`, `critic_lr`, `shared_head_lr` | inherit `lr` (`-1` sentinel) | optional; when `>= 0` clamped to `[1e-6, 1e-2]` |
 | | `ent_coef` | `0.01` | `[0, 0.2]` |
 | | `gamma` | `0.99` | `[0.80, 0.9999]` |
 | | `gae_lambda` | `0.95` | `[0.50, 1.0]` |
@@ -61,19 +62,145 @@ Every section and key is optional. Missing keys keep the previous/default value.
 - Weighted sampling is done on the GPU with Philox RNG (`--state-setter weighted`), so hot-reloaded
   weights take effect in the next `reset_masked()` without recapturing the CUDA Graph.
 
+## Network architecture & PPO options (CLI / checkpoint)
+
+Structural network options are configured on the command line and persisted in
+`TRAIN_STATE.json`; hot-reloading a `config.json` never changes them.
+
+| CLI flag | Default | Description |
+| :--- | :--- | :--- |
+| `--hidden-dims d1,d2,...` | - | Explicit policy hidden widths (e.g. `1024,1024,512,512`); overrides `--hidden-dim`/`--layers` |
+| `--critic-dims d1,d2,...` | policy dims | Explicit critic hidden widths |
+| `--hidden-dim H` / `--layers L` | `256` / `2` | Uniform legacy hidden width (`L` layers of width `H`) |
+| `--activation relu\|leaky_relu\|tanh\|sigmoid\|silu\|gelu` | `tanh` | Hidden activation (default preserves old checkpoints) |
+| `--residual` | off | Width-preserving hidden layers (index > 0) become `y = x + Act(LayerNorm?(Linear(x)))` |
+| `--layer-norm` | off | LayerNorm inside each hidden layer/residual block |
+| `--lr-schedule constant\|linear\|cosine` | `constant` | Per-update LR schedule using `progress = clamp(global_steps_before_update / total_steps, 0, 1)` |
+| `--lr-final LR` | base lr | Final LR reached at `progress = 1` (`linear`: `base + (final-base)*p`; `cosine`: `final + (base-final)*0.5*(1+cos(pi*p))`) |
+| `--policy-lr LR`, `--critic-lr LR`, `--shared-head-lr LR` | base lr / config `ppo.*` | Separate base LRs (`shared_head_lr < 0` falls back to `min(policy_lr, critic_lr)`) |
+| `--freeze-policy-updates N` | `0` | For the first `N` updates only the critic optimizer steps (policy/shared head weights unchanged) |
+
+- Base LR resolution: `--lr` or config `ppo.lr` or `3e-4`. Per-model LR resolution:
+  CLI flag, else config `ppo.policy_lr` / `ppo.critic_lr` / `ppo.shared_head_lr` when `>= 0`,
+  else base LR. All LRs must be finite and `>= 0`.
+- Dynamic `config.json` per-model LR fields (`ppo.policy_lr`, `ppo.critic_lr`,
+  `ppo.shared_head_lr`) hot-reload as base values; `-1`/absent inherits `ppo.lr`. The LR
+  schedule, `lr_final` and freeze policy are structural and are not hot-reloaded (unknown keys
+  in `config.json` are ignored).
+- `TRAIN_STATE.json` persists `policy_layer_sizes`, `critic_layer_sizes`, `activation`,
+  `optim`, `add_layer_norm`, `residual`, `has_shared_head`, `shared_head_layers`,
+  `lr_schedule`, `lr_final`, `policy_lr`, `critic_lr`, `shared_head_lr`,
+  `freeze_policy_updates` and `policy_frozen_remaining`. Resume/rollback validates topology
+  (activation, residual, dims, shared head, layer norm) and `lr_schedule` when present; old
+  checkpoints missing the new fields default to `residual=false`, `lr_schedule=constant`,
+  `policy_frozen_remaining=freeze_policy_updates`.
+
 ## Multi-GPU
 
 With NCCL enabled the reloaded config is packed (`PackedDynamicConfig`) and broadcast from rank 0 so
 all ranks apply identical values at the same update.
 
-## `metrics.jsonl`
+## Metrics JSONL & freestyle detectors (Phase 5A W3)
 
 One JSON object per update (rank 0 only) with reward-invariant fields: `goals_per_min`,
 `conceded_per_min`, `touches_per_min`, `aerial_touch_pct`, `avg_shot_speed`, `demos`,
 `supersonic_pct`, `avg_boost`, `elo`, `win_rate_vs_snapshots` (`-1` = not yet measured),
 `approx_kl`, `clip_fraction`, `entropy`, `value_loss`, `explained_variance`, `sps_env`,
-`sps_train`, `vram_mb`, `amp_scale`, `nan_count`, `active_config_version`, plus `update`,
-`total_steps`, `env_steps`, `timestamp`.
+`sps_train`, `vram_mb`, `amp_scale`, `nan_count`, `active_config_version`, `lr_policy`, `lr_critic`,
+plus `update`, `total_steps`, `env_steps`, `timestamp`.
+
+Deterministic GPU mechanic detectors append 9 freestyle keys after `lr_critic`:
+
+| Key | Meaning |
+| :--- | :--- |
+| `air_dribble_events` | ≥3 consecutive airborne touches by the same car (ball z ≥ 250, gaps ≤ 1.25 s) |
+| `flip_reset_events` | airborne ball touch restoring flip/dodge flags (flag-transition detector) |
+| `double_tap_events` / `double_tap_goals` | aerial touch → backboard contact above crossbar → second aerial touch; goal within 2 s |
+| `musty_flick_events` | heuristic inverted/hood flick with large ball velocity delta |
+| `mechanical_goals` / `mechanical_goal_pct` | goals preceded by any mechanical event within 5 s; percent of total goals |
+| `air_time_pct` | % of agent-steps with the car airborne |
+| `spin_without_touch_pct` | % of agent-steps airborne + spinning without a recent ball touch (anti reward-hacking) |
+
+Detector thresholds/definitions live in `include/gigalearn_cuda/mechanic_detector.cuh`;
+aggregate counters are device-side and read to host only at update/eval boundaries
+(`GpuEnvSet::reset_mechanic_counters()` / `read_mechanic_counters()`).
+
+## Guard evaluation (Phase 5A W4)
+
+Opt-in deterministic evaluation of the current policy against a frozen anchor policy on an
+isolated env (never the training env). Disabled by default: with `--guard-eval` absent, no
+isolated env/anchor is constructed and no `guard_*` keys are written.
+
+| CLI flag | Default | Description |
+| :--- | :--- | :--- |
+| `--guard-eval` | off | Enable guard evaluation (rank 0 only; disabled on other ranks) |
+| `--guard-interval U` | `50` | Run a guard evaluation every `U` update(s) (`>= 1`) |
+| `--guard-episodes N` | `100` | Completed episodes per guard evaluation (`>= 1`) |
+| `--guard-envs N` | `64` | Isolated env count; effective envs = `min(guard_envs, guard_episodes)` |
+| `--guard-step-timeout SEC` | `20.0` | Guard episode timeout in sim seconds (finite `> 0`) |
+| `--guard-anchor MODE` | `initial` | `initial` (initial/resumed snapshot), `best` (refresh on new best checkpoint), or `checkpoint` (snapshot from loaded/rolled-back checkpoint policy) |
+
+Validation when enabled: even `cars_per_env >= 2` (1v1/2v2/3v3), `interval_updates >= 1`,
+`episodes >= 1`, `num_envs >= 1`, finite `step_timeout_seconds > 0`, finite non-negative
+freestyle weights. Invalid configs throw at `Learner`/`PolicyVersionManager` construction.
+
+**Determinism:** the isolated env uses `FuzzedKickoffState`, goal-score terminals, timeout
+`step_timeout_seconds`, no OOB/no-touch terminals, default `RewardConfig`, and seed
+`base_env_config.seed ^ 0x5D5D5D5D9E3779B9`. Before every evaluation the RNG is re-seeded with
+`base_env_config.seed ^ 0xABCDEF0123456789` and `reset()` is called, giving identical initial
+states and reset sequences. Both policies use deterministic (argmax) inference; observation
+normalization uses the same Welford stats as ELO when `--normalize-obs` is enabled (without
+mutating stats).
+
+**Teams & episodes:** env `e` assigns the current policy to team `e & 1` and the anchor to the
+other team (balanced across envs; car slots alternate teams by index parity). Episode quotas per
+env are `episodes / effective_envs` plus 1 for the first `episodes % effective_envs` envs, summing
+exactly to `episodes`. Episodes end on `reset_mask` (goal or timeout); goal outcome uses
+`scoring_team` vs the env's current team. A safety cap of
+`max_quota * ceil(timeout_seconds * 120 / tick_skip) + 100` steps throws if exceeded.
+Envs that finish their quota early continue stepping until all quotas complete (extra ends are
+ignored for win/loss/draw, while detector counters accumulate over all executed env steps; the
+`sim_minutes` denominator covers the same executed window).
+
+**Formulas:**
+- `guard_winrate = (wins + 0.5 * draws) / episodes` (0 if no episodes).
+- `sim_minutes = steps_executed * effective_envs * tick_skip * DELTA_TIME / 60` (`>= 1e-9`).
+- `guard_*_per_min = events / sim_minutes` for air dribble, flip reset, double tap, musty flick.
+- `guard_mechanical_goal_pct = 100 * mechanical_goals / total_goals` (0 if no goals).
+- `guard_freestyle_score = weighted_mean(rates) + bonus * (guard_mechanical_goal_pct / 100)`,
+  where `weighted_mean = (w_ad*air_dribble + w_fr*flip_reset + w_dt*double_tap + w_mf*musty) /
+  (w_ad+w_fr+w_dt+w_mf)` (0 if sum ≤ 0); defaults: all weights `1.0`, bonus `1.0`.
+
+On updates where an evaluation ran, these keys are appended to `metrics.jsonl` (and a console
+summary printed): `guard_winrate`, `guard_air_dribble_per_min`, `guard_flip_reset_per_min`,
+`guard_double_tap_per_min`, `guard_musty_per_min`, `guard_mechanical_goal_pct`,
+`guard_freestyle_score`, `guard_episodes`. Non-finite guard outputs increment `nan_count`
+(defensive; normal outputs are finite).
+
+**Anchor persistence:** the frozen anchor (`shared_head` if present + `policy`, no grads,
+`train(false)`) is saved with checkpoints to `<ckpt>/guard_anchor/POLICY.pt` (+ optional
+`SHARED_HEAD.pt`) via `ModelSet::save(dir, save_optims=false)`. `TRAIN_STATE.json` also persists
+`guard_updates_since_eval` and `guard_last_eval_update` (optional; old checkpoints default to 0).
+Fresh runs initialize the anchor from the initial policy (all anchor modes). On
+`load_checkpoint`/`rollback_to_checkpoint`, the persisted anchor is restored when present
+(otherwise initialized from the loaded policy); `checkpoint` mode always refreshes the anchor
+from the just-loaded policy. `best` mode refreshes the anchor from the current policy immediately
+before saving a new `best` checkpoint.
+
+## Supervisor LLM mode & guard rollback
+
+`tools/supervisor.py` reads all freestyle and `guard_*` metrics, clamps the new config fields
+(`mutator_weights.wall_air_dribble/backboard_double_tap/hood_flick_musty` `[0,100]`,
+`ppo.policy_lr/critic_lr/shared_head_lr` `[1e-6, 1e-2]`), and rejects unknown/structural keys.
+When a config edit is applied, the supervisor snapshots the latest valid guard values
+(`pre_edit_guard_winrate`, `pre_edit_guard_freestyle_score`, `pre_edit_guard_metrics`) and sets
+`pending_evaluation = true`. While pending, a valid guard row after the edit with a relative drop
+strictly greater than `--rollback-guard-drop` (default `0.15` = 15%) in either metric triggers
+rollback (files restored, `rollback_request.json` written, `decision_log.md` updated, state
+cleared). Guard rows with `guard_episodes <= 0` or non-finite/missing values are ignored.
+`--dry-run` logs `[DRY-RUN]` decisions without mutating config/state/rollback request files.
+The full LLM prompt, response schema, allowed parameters and prohibited actions are documented in
+`docs/SUPERVISOR_PROMPT.md`.
 
 ## Replay file format (GLR1)
 
