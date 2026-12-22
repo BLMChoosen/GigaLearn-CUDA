@@ -1,11 +1,14 @@
 # GigaLearn-CUDA `config.json` Schema (v1.1.0)
 
 `--config <path>` enables a dynamic JSON configuration that is **validated and clamped in C++**
-(`src/config.cpp`) and **hot-reloaded between PPO updates** (file mtime / `version` change). All
-runtime-tunable values are device-side weights, so reloads never invalidate the CUDA Graph.
-Structural fields (shapes) are never hot-applied; a mismatch is logged and ignored.
+(`src/config.cpp`) and **hot-reloaded between PPO updates** (file content change; `version` is
+reported as `active_config_version`). Runtime-tunable values are applied without invalidating the
+CUDA Graph (weights are device-side; `self_play.pool_fraction` / `pool_sampling` update the
+`PolicyVersionManager` selection state via `set_pool_params`). Structural fields (shapes) are never
+hot-applied; a mismatch is logged and ignored.
 
-Every section and key is optional. Missing keys keep the previous/default value.
+Every section and key is optional; omitted sections/keys take their schema defaults (a hot reload
+replaces the whole dynamic config).
 
 ```json
 {
@@ -16,11 +19,14 @@ Every section and key is optional. Missing keys keep the previous/default value.
   "replay_bucket_weights": {"ground": 0.2, "aerial": 0.25, "wall": 0.2, "save": 0.2, "pre_goal": 0.15},
   "reward_weights": {"goal": 10, "touch": 1, "air_touch": 0.5, "air_dribble": 0.3,
                      "ball_speed": 0.05, "boost_pickup": 0.05, "demo": 0.2,
+                     "flip_reset": 3.0, "double_tap": 2.0, "double_tap_goal": 5.0,
+                     "musty_flick": 3.0, "mechanical_goal": 4.0, "air_time": 0.2,
                      "zero_sum": true, "team_spirit": 0.3, "opponent_scale": 1.0},
+  "penalty_weights": {"spin_without_touch": 0.1},
   "ppo": {"lr": 3e-4, "ent_coef": 0.01, "gamma": 0.99, "gae_lambda": 0.95,
           "clip_range": 0.2, "epochs": 3, "minibatch_size": 16384},
-  "self_play": {"chance": 0.25, "snapshot_interval": 500000,
-                "timeout_seconds": 300, "no_touch_timeout": 0},
+  "self_play": {"chance": 0.25, "pool_fraction": 0.5, "pool_sampling": "elo",
+                "snapshot_interval": 500000, "timeout_seconds": 300, "no_touch_timeout": 0},
   "structural": {"hidden_dim": 512, "num_layers": 2, "layer_norm": true}
 }
 ```
@@ -29,14 +35,16 @@ Every section and key is optional. Missing keys keep the previous/default value.
 
 | Section | Key | Default | Clamp range |
 | :--- | :--- | :--- | :--- |
-| root | `version` | `1` | integer; increment to force a reload (reported as `active_config_version`) |
+| root | `version` | `1` | integer; any file content change triggers a reload; value is reported as `active_config_version` |
 | `mutator_weights` | `kickoff`, `fuzzed_kickoff`, `random`, `shot_striker`, `save_defense`, `aerial`, `air_dribble`, `double_tap`, `wall_play`, `replay`, `wall_air_dribble`, `backboard_double_tap`, `hood_flick_musty` | `kickoff=1`, rest `0` | `[0, 100]`; all-zero falls back to `kickoff=1` |
 | `replay_bucket_weights` | `ground`, `aerial`, `wall`, `save`, `pre_goal` | `0.2/0.25/0.2/0.2/0.15` | `[0, 100]` |
 | `reward_weights` | `goal`, `touch`, `shot`, `save`, `assist`, `velocity_ball_to_goal`, `velocity_player_to_ball`, `align_ball_goal`, `air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `save_boost`, `demo` | see header | `[0, 100]` (velocity terms see `config.cpp`) |
+| | `flip_reset`, `double_tap`, `double_tap_goal`, `musty_flick`, `mechanical_goal`, `air_time` | `0` | `[0, 100]`; Phase 5C mechanical event / gated air-time terms (see Phase 5C section) |
 | | `concede_scale`, `demoed_scale` | `-1`, `0` | `[-10, 10]` |
 | | `zero_sum` | `false` | bool; enables per-term `own - opponent_scale * opp_avg` |
 | | `team_spirit` | `0` | `[0, 1]`; blends own reward with team average |
 | | `opponent_scale` | `1` | `[0, 2]` |
+| `penalty_weights` | `spin_without_touch` | `0` | `[0, 100]`; positive magnitude subtracted from reward (see Phase 5C section) |
 | `ppo` | `lr` | `3e-4` | `[1e-6, 1e-2]` |
 | | `policy_lr`, `critic_lr`, `shared_head_lr` | inherit `lr` (`-1` sentinel) | optional; when `>= 0` clamped to `[1e-6, 1e-2]` |
 | | `ent_coef` | `0.01` | `[0, 0.2]` |
@@ -44,18 +52,25 @@ Every section and key is optional. Missing keys keep the previous/default value.
 | | `gae_lambda` | `0.95` | `[0.50, 1.0]` |
 | | `clip_range` | `0.2` | `[0.05, 0.5]` |
 | | `vf_coef`, `max_grad_norm` | `0.5`, `0.5` | `[0, 10]`, `[0.05, 20]` |
-| | `epochs`, `minibatch_size` | `3`, `16384` | positive integers, bounded in `config.cpp` |
+| | `epochs`, `minibatch_size` | `3`, `16384` | integers `[1, 16]`, `[64, 262144]` |
 | `self_play` | `chance` | `0.25` | `[0, 1]` |
-| | `snapshot_interval` | `500000` | positive integer (steps) |
+| | `snapshot_interval` | `500000` | integer `[1000, 100000000]` (steps) |
 | | `timeout_seconds` | `300` | `[2, 600]` |
 | | `no_touch_timeout` | `0` | `[0, 120]` (`0` = disabled) |
-| `structural` | `mode`, `num_envs`, `rollout_steps`, `hidden_dim`, `num_layers`, `layer_norm` | - | informational; compared against the running trainer, mismatches are rejected with a warning |
+| | `pool_fraction` | `0` | `[0, 1]`; conditional probability of external pool on self-play updates (hot-reloadable) |
+| | `pool_sampling` | `"uniform"` | `uniform` \| `elo` \| `latest` \| `weighted`; invalid value throws `std::invalid_argument` (hot-reloadable) |
+| `structural` | `mode`, `num_envs`, `rollout_steps`, `hidden_dim`, `num_layers`, `layer_norm` | - | informational; compared against the running trainer, mismatches are ignored with a warning |
 
 ## Validation rules
 
 - **Malformed JSON, wrong types or non-finite numbers (`NaN`/`Inf`) reject the whole file.** The
   previously active configuration stays in force; nothing is half-applied.
-- Finite out-of-range values are **clamped** to the ranges above.
+- Finite out-of-range values are **clamped** to the ranges above. New Phase 5C reward weights,
+  `penalty_weights.spin_without_touch` and `self_play.pool_fraction` obey the same rule.
+- `self_play.pool_sampling` must be one of `uniform`, `elo`, `latest`, `weighted`; any other
+  string throws `std::invalid_argument` and rejects the file.
+- `penalty_weights` is a top-level section; unknown keys are ignored and missing sections/keys
+  take defaults. All new Phase 5C keys default to `0`/`"uniform"` so existing configs are unaffected.
 - Mutator names map to GPU state setters: `kickoff`, `fuzzed_kickoff`, `random`, `shot_striker`
   (`ShotStrikerState`), `save_defense`, `aerial`, `air_dribble` (`AirDribbleSetupState`),
   `double_tap`, `wall_play`, `replay` (`ReplayStateSetter`).
@@ -124,6 +139,9 @@ Deterministic GPU mechanic detectors append 9 freestyle keys after `lr_critic`:
 Detector thresholds/definitions live in `include/gigalearn_cuda/mechanic_detector.cuh`;
 aggregate counters are device-side and read to host only at update/eval boundaries
 (`GpuEnvSet::reset_mechanic_counters()` / `read_mechanic_counters()`).
+
+Phase 5C adds per-term reward telemetry keys (`reward_*` / `penalty_*`) and pool metrics
+(`pool_*`) to `metrics.jsonl`; see the **Phase 5C** section at the end of this document.
 
 ## Guard evaluation (Phase 5A W4)
 
@@ -336,3 +354,217 @@ dynamic keys via the supervisor within the clamp ranges above). Shipped weights:
   matching the BC `.npz`, `--init-policy-weights`, `--freeze-policy-updates`, separate LRs
   (`--policy-lr 1e-5 --critic-lr 3e-4`), `--guard-eval`, and the existing `tools/supervisor.py`.
   Full runbook: [PHASE5B_RUNBOOK.md](PHASE5B_RUNBOOK.md).
+
+---
+
+## Phase 5C — Stage 2/3 Freestyle Rewards, External Pool & Hot-Reload
+
+Phase 5C adds mechanical/esthetic reward terms, an anti-reward-hacking penalty, per-term reward
+telemetry, external opponent-pool CLI/config and pool ELO persistence. Architecture, detector
+emission semantics, curriculum presets and the full promotion workflow are documented in
+[`PHASE5C_STAGE2_3.md`](PHASE5C_STAGE2_3.md); frozen names/keys match
+[`PHASE5C_CONTRACTS.md`](PHASE5C_CONTRACTS.md).
+
+### Config additions & example snippet
+
+```json
+{
+  "version": 4,
+  "reward_weights": {
+    "goal": 10.0, "touch": 1.0, "air_touch": 0.5, "air_dribble": 0.5,
+    "zero_sum": true, "team_spirit": 0.2, "opponent_scale": 1.0,
+    "flip_reset": 3.0, "double_tap": 2.0, "double_tap_goal": 5.0,
+    "musty_flick": 3.0, "mechanical_goal": 4.0, "air_time": 0.2
+  },
+  "penalty_weights": {"spin_without_touch": 0.1},
+  "self_play": {
+    "chance": 0.25, "snapshot_interval": 500000,
+    "timeout_seconds": 300.0, "no_touch_timeout": 0.0,
+    "pool_fraction": 0.5, "pool_sampling": "elo"
+  }
+}
+```
+
+These values match the shipped Stage 3 profile (`configs/stage3_{1v1,2v2,3v3}.json`); Stage 2
+templates use lower weights and `pool_fraction: 0.0` / `pool_sampling: "uniform"`. Shipped JSON
+files are authoritative.
+
+| Section | Key | Default | Clamp / valid values | Semantics |
+| :--- | :--- | ---: | :--- | :--- |
+| `reward_weights` | `flip_reset`, `double_tap`, `double_tap_goal`, `musty_flick`, `mechanical_goal` | `0.0` | `[0, 100]` | One-shot event reward: raw per-car term `1.0` on the agent-step whose `MechanicStepEvents` flag is set (`flip_reset_event`, `double_tap_event`, `double_tap_goal_event`, `musty_event`, `mechanical_goal_event`); applied as `+weight * term` (or `+weight * zs_val` with `zero_sum`). |
+| `reward_weights` | `air_time` | `0.0` | `[0, 100]` | Per-step reward: raw per-car term `1.0` on each agent-step with `air_time_step == 1` (`airborne && ball.z >= 250 && dist(car, ball) <= 450`); applied via `accumulate_reward_term` (`+weight` before zero-sum/team-spirit redistribution). |
+| `penalty_weights` | `spin_without_touch` | `0.0` | `[0, 100]` | Per-step penalty: raw per-car term `1.0` on each agent-step with `spin_without_touch_step == 1` (`airborne && \|ang_vel\| >= 2.5 rad/s && no touch in the last 1.0 s`), **subtracted** from reward (`total_reward -= weight * zs_val`). Positive magnitude weight; telemetry reports a positive magnitude. |
+| `self_play` | `pool_fraction` | `0.0` | `[0, 1]` | Conditional probability of selecting the external pool on self-play updates when the pool is non-empty. |
+| `self_play` | `pool_sampling` | `"uniform"` | `uniform` \| `elo` \| `latest` \| `weighted` | Entry sampling mode over the external pool; invalid values throw `std::invalid_argument`. |
+
+- All new weights are `zero_sum` / `team_spirit` / `opponent_scale` compatible and applied via the
+  shared `accumulate_reward_term(...)` helper from the detector-emitted `MechanicStepEvents`
+  (`mechanic_detector` is the single source of truth; `step_core()` runs the detector before the
+  reward kernel). Defaults `0.0` preserve legacy behavior.
+- Non-finite values in any new field reject the whole file; finite out-of-range values are clamped.
+- `pool_fraction` and `pool_sampling` are **hot-reloadable** (`set_pool_params`); with
+  `pool_fraction == 0` the external pool is never selected and legacy snapshot self-play behavior
+  is unchanged.
+
+### `PackedDynamicConfig` additions (NCCL broadcast)
+
+`PackedDynamicConfig` stays trivially copyable and standard layout (`static_assert`-checked):
+
+- `uint8_t reserved[4] = {};` (was `reserved[5]`) **plus** `uint8_t pool_sampling = 0;`
+  (`0 = Uniform`, `1 = Elo`, `2 = Latest`, `3 = Weighted`).
+- New floats: `reward_flip_reset`, `reward_double_tap`, `reward_double_tap_goal`,
+  `reward_musty_flick`, `reward_mechanical_goal`, `reward_air_time`,
+  `penalty_spin_without_touch`, `self_play_pool_fraction`.
+- `mutator_weights[13]` is unchanged. `pack_dynamic_config` / `unpack_dynamic_config` round-trip
+  every new field; `serialize_dynamic_config_json` / `parse_dynamic_config_json` include all new
+  keys (including `penalty_weights`); `clamp_dynamic_config` clamps them.
+
+### Hot-reload vs structural CLI
+
+- **Hot-reloadable between updates** (validated in `config.cpp`, packed/broadcast for NCCL,
+  applied on the next update without recapturing the CUDA Graph): all new `reward_weights.*` keys,
+  `penalty_weights.spin_without_touch`, `self_play.pool_fraction`, `self_play.pool_sampling`.
+  `apply_dynamic_config()` maps the new weights into `RewardConfig` and updates
+  `reward_cfg.*.zero_sum` with the global `{zero_sum, team_spirit, opponent_scale}`.
+- **Structural CLI (loaded once, not hot-reloadable):** `--opponent-pool`,
+  `--pool-skip-incompatible`, `--pool-max-entries`. The pool is loaded by the `Learner` after the
+  active model topology exists (`load_opponent_pool(template_models, active_mode)`). CLI
+  `--pool-sampling` sets the initial sampling mode; subsequent config reloads may update
+  `self_play.pool_sampling` via `set_pool_params`.
+
+### CLI flags (external pool)
+
+| CLI flag | Default | Description |
+| :--- | :--- | :--- |
+| `--opponent-pool <path>` | none | Path to `pool.json` or to a directory containing `pool.json`. Loaded frozen (policy + optional shared head only). |
+| `--pool-sampling <mode>` | `uniform` | Initial pool sampling mode: `uniform\|elo\|latest\|weighted`. |
+| `--pool-skip-incompatible` | off | Skip incompatible pool entries with a stderr warning instead of throwing `std::runtime_error`. |
+| `--pool-max-entries <N>` | `0` | Maximum number of pool entries loaded (`0` = unlimited). |
+
+`--pool-sampling` overrides the config's `self_play.pool_sampling` as the initial mode; without
+either the initial mode is `uniform`. Sampling rules: `uniform` = equal probability; `weighted` ∝
+`entry.weight` (falls back to uniform if total `<= 0`); `elo` ∝ `10^(entry.elo/400)` (stabilized);
+`latest` = deterministic highest `global_steps` (manifest field) if present, else last manifest
+entry. `PolicyVersionConfig` carries `opponent_pool`, `pool_sampling`, `pool_skip_incompatible`,
+`max_pool_entries`, `pool_fraction`.
+
+### `metrics.jsonl` additions
+
+Always emitted (finite; `0.0` when the term is inactive). The device reward kernel accumulates
+rollout **sums** of raw weighted term magnitudes in `RewardTermTelemetry.sum_*` (no host sync); at
+the update boundary the learner divides each sum by `MechanicEventCounters.total_agent_steps` and
+emits the **mean raw weighted term magnitude per agent-step before zero-sum redistribution**
+(`sum(weight * raw_term) / total_agent_steps`). Penalty telemetry is reported as a positive
+magnitude although the penalty is subtracted from reward; zero-sum/team-spirit redistribution does
+not change these raw telemetry values:
+
+| Key | Meaning |
+| :--- | :--- |
+| `reward_flip_reset` | Mean weighted `flip_reset` term per agent-step |
+| `reward_double_tap` | Mean weighted `double_tap` term per agent-step |
+| `reward_double_tap_goal` | Mean weighted `double_tap_goal` term per agent-step |
+| `reward_musty_flick` | Mean weighted `musty_flick` term per agent-step |
+| `reward_mechanical_goal` | Mean weighted `mechanical_goal` term per agent-step |
+| `reward_air_time` | Mean weighted `air_time` term per agent-step |
+| `penalty_spin_without_touch` | Mean weighted spin-without-touch penalty magnitude per agent-step |
+
+Emitted only when the loaded pool has entries (`pool_entries > 0`):
+
+| Key | Meaning |
+| :--- | :--- |
+| `pool_entries` | Number of loaded pool entries (int) |
+| `pool_elo` | Current `"pool"` rating (float; initial/default rating before matches) |
+| `pool_win_rate` | Win rate vs pool (`-1` when not yet run / no goals) |
+| `pool_selected_id` | JSON string: selected pool entry id if pool was used in self-play this update, else `""` |
+
+Existing detector keys (`air_dribble_events`, `flip_reset_events`, `double_tap_events`,
+`double_tap_goals`, `musty_flick_events`, `mechanical_goals`, `mechanical_goal_pct`,
+`air_time_pct`, `spin_without_touch_pct`) and conditional `guard_*` keys are unchanged. Pool ELO
+matches run only when skill evaluation (`--elo`) is enabled; existing snapshot ELO behavior is
+unchanged when the pool is empty.
+
+### `pool.json` manifest (version 1)
+
+```json
+{
+  "version": 1,
+  "mode": "1v1",
+  "entries": [
+    {
+      "id": "bc_stage1_v1",
+      "path": "bc/policy.npz",
+      "weight": 1.0,
+      "elo": 1000.0,
+      "tag": "bc",
+      "source": "stage1_bc",
+      "topology": { "optional": "informational" }
+    },
+    {
+      "id": "stage2_1v1_100k",
+      "path": "ckpt_stage2_100k",
+      "weight": 1.0,
+      "elo": 1042.5
+    }
+  ]
+}
+```
+
+| Field | Required | Rule |
+| :--- | :---: | :--- |
+| `version` | yes | must be `1` |
+| `mode` | yes | must match the active trainer mode (`1v1`, `2v2`, `3v3`, ...) |
+| `entries` | yes | array; each `id` non-empty and unique in the manifest |
+| `entries[].path` | yes | relative to the manifest directory or absolute; checkpoint directory or `.npz` bundle |
+| `entries[].weight` | no | default `1.0`; `>= 0`, finite |
+| `entries[].elo` | no | default `1000.0`; finite |
+| `entries[].global_steps` | no | optional non-negative integer used by `latest` sampling; absent/invalid = `-1` |
+| `entries[].tag`, `source`, `topology` | no | optional informational metadata |
+
+**Directory layout & validation:**
+
+- Checkpoint-directory entry: `POLICY.pt` required; `SHARED_HEAD.pt` optional, must exist iff the
+  topology has a shared head; `TRAIN_STATE.json` optional. When present, `TRAIN_STATE.json`
+  validates `obs_dim`, `num_actions`, `mode` (if non-empty), `policy_layer_sizes`,
+  `shared_head_layers`/`has_shared_head`, `activation`, `add_layer_norm`, `residual`. When absent,
+  weights are validated strictly by loading into a cloned policy(+shared_head) template
+  `ModelSet` (key/shape mismatch → incompatible).
+- `.npz` entry: uncompressed BC policy bundle from Phase 5B; reused validation/load via
+  `load_policy_weights_npz` into the cloned template (shared-head presence must match).
+- Validation of `obs_dim`, `num_actions`, topology and `mode` is mandatory; only policy (+shared
+  head) weights are loaded (no critic/optimizer). By default an incompatible entry throws
+  `std::runtime_error` naming id + reason; `--pool-skip-incompatible` logs a warning to stderr and
+  skips it.
+
+### `POOL_STATE.json` schema
+
+Written to `<checkpoint_folder>/POOL_STATE.json` by `save_checkpoint` when the pool is non-empty;
+restored on `load_checkpoint` / `rollback_to_checkpoint` for matching entry ids (unknown ids are
+ignored; pool models are re-loaded from the manifest):
+
+```json
+{
+  "version": 1,
+  "entries": {
+    "bc_stage1_v1": { "elo": 1012.5 },
+    "stage2_1v1_100k": { "elo": 987.5 }
+  }
+}
+```
+
+### Supervisor additions
+
+`tools/supervisor.py` `PARAM_BOUNDS` adds `reward_weights.flip_reset`, `.double_tap`,
+`.double_tap_goal`, `.musty_flick`, `.mechanical_goal`, `.air_time` `[0, 100]`,
+`penalty_weights.spin_without_touch` `[0, 100]`, and `self_play.pool_fraction` `[0, 1]`.
+`default_dynamic_config()` includes all new keys, `penalty_weights`, and
+`self_play.pool_fraction` / `self_play.pool_sampling: "uniform"`. Optional anti-reward-hacking
+rollback guard (default off): `--reward-hack-guard` (rollback reasons start
+`reward_hacking_spin_without_touch` when spin is high/rising without mechanic/touch gains, or
+`reward_hacking_air_time_dominance` when air-time dominates `reward_*` with zero mechanic events),
+`--reward-hack-spin-pct` (default `25.0`), `--reward-hack-spin-rise` (default `5.0`),
+`--reward-hack-airtime-dominance` (default `0.8`).
+Existing cooldown/clamp/±25% step, >15% guard rollback, NaN and ELO triggers remain active. See
+[`PHASE5C_STAGE2_3.md`](PHASE5C_STAGE2_3.md) §5 and [`SUPERVISOR_PROMPT.md`](SUPERVISOR_PROMPT.md).
+Config templates: `configs/stage2_1v1_explore.json`, `configs/stage2_2v2_explore.json`,
+`configs/stage2_1v1.json`, `configs/stage2_2v2.json`, `configs/stage3_1v1.json`,
+`configs/stage3_2v2.json`, `configs/stage3_3v3.json`.
