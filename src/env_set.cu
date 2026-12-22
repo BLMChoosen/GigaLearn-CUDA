@@ -39,7 +39,7 @@ void validate_replay_bucket_weights_host(const ReplayBucketWeights& weights) {
 }
 
 void validate_state_setter_mode(StateSetterMode mode) {
-    if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(StateSetterMode::WeightedCurriculum)) {
+    if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(StateSetterMode::HoodFlickMustyState)) {
         throw std::invalid_argument("Unsupported StateSetterMode value");
     }
 }
@@ -98,6 +98,7 @@ GpuEnvSet::GpuEnvSet(const GpuEnvSetConfig& config)
     reset_mask_.allocate(config_.num_envs);
     rng_states_.allocate(total_cars_sz);
     event_buffers_.allocate(config_.num_envs, config_.cars_per_env);
+    detector_buffers_.allocate(config_.num_envs, config_.cars_per_env);
 
     d_mutator_weights_.allocate(kNumMutators);
     d_reward_config_.allocate(1);
@@ -146,6 +147,7 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
         d_reward_config_.free();
         d_mutator_weights_.free();
         event_buffers_ = DeviceEventBuffers{};
+        detector_buffers_.free();
         rng_states_.free();
         reset_mask_.free();
         truncated_.free();
@@ -174,6 +176,7 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
         reset_mask_ = std::move(other.reset_mask_);
         rng_states_ = std::move(other.rng_states_);
         event_buffers_ = std::move(other.event_buffers_);
+        detector_buffers_ = std::move(other.detector_buffers_);
         d_mutator_weights_ = std::move(other.d_mutator_weights_);
         d_reward_config_ = std::move(other.d_reward_config_);
         d_terminal_config_ = std::move(other.d_terminal_config_);
@@ -266,6 +269,7 @@ void GpuEnvSet::reset() {
     truncated_.zero_async(stream);
     reset_mask_.zero_async(stream);
     event_buffers_.zero_async(stream);
+    detector_buffers_.zero_async(stream);
 
     launch_snapshot_pre_step(
         sim_ctx_->GetBallState(),
@@ -351,6 +355,18 @@ void GpuEnvSet::step_core(const int32_t* d_actions, uint32_t tick_skip, bool bui
         rewards_.data(),
         stream);
 
+    launch_update_mechanic_detectors(
+        sim_ctx_->GetBallState(),
+        sim_ctx_->GetCarState(),
+        sim_ctx_->GetArenaState(),
+        counters,
+        detector_buffers_.view(),
+        detector_buffers_.counters.data(),
+        config_.num_envs,
+        config_.cars_per_env,
+        effective_tick_skip,
+        stream);
+
     if (build_post_obs) {
         launch_build_obs(
             sim_ctx_->GetBallState(),
@@ -410,6 +426,15 @@ void GpuEnvSet::reset_masked(const uint8_t* d_mask) {
         config_.cars_per_env,
         stream);
 
+    // Reset per-env/per-car detector state for masked envs only. Aggregate
+    // counters are intentionally untouched (events already counted in step_core).
+    launch_reset_mechanic_detector_state_masked(
+        mask,
+        detector_buffers_.view(),
+        config_.num_envs,
+        config_.cars_per_env,
+        stream);
+
     launch_build_obs(
         sim_ctx_->GetBallState(),
         sim_ctx_->GetCarState(),
@@ -433,6 +458,40 @@ void GpuEnvSet::reset_masked(const uint8_t* d_mask) {
 void GpuEnvSet::step_and_reset(const int32_t* d_actions, uint32_t tick_skip) {
     step(d_actions, tick_skip);
     reset_masked(nullptr);
+}
+
+void GpuEnvSet::reset_mechanic_counters() {
+    if (!detector_buffers_.counters) {
+        return;
+    }
+    launch_zero_mechanic_counters(detector_buffers_.counters.data(), stream_.get());
+}
+
+void GpuEnvSet::read_mechanic_counters(MechanicEventCounters& out) const {
+    if (!detector_buffers_.counters) {
+        out = MechanicEventCounters{};
+        return;
+    }
+    const cudaStream_t stream = stream_.get();
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        &out,
+        detector_buffers_.counters.data(),
+        sizeof(MechanicEventCounters),
+        cudaMemcpyDeviceToHost,
+        stream));
+    GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+const MechanicEventCounters* GpuEnvSet::d_mechanic_counters() const noexcept {
+    return detector_buffers_.counters.data();
+}
+
+const MechanicDetectorEnvState* GpuEnvSet::d_mechanic_env_state() const noexcept {
+    return detector_buffers_.env_state.data();
+}
+
+const MechanicDetectorCarState* GpuEnvSet::d_mechanic_car_state() const noexcept {
+    return detector_buffers_.car_state.data();
 }
 
 void GpuEnvSet::invalidate_cuda_graph() noexcept {

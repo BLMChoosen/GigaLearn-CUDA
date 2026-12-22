@@ -2,6 +2,7 @@
 
 #include "gigalearn_cuda/action_parser.cuh"
 #include "gigalearn_cuda/common.cuh"
+#include "gigalearn_cuda/mechanic_detector.cuh"
 #include "gigalearn_cuda/obs_builder.cuh"
 #include "gigalearn_cuda/replay_setter.cuh"
 #include "gigalearn_cuda/state_setter.cuh"
@@ -49,6 +50,16 @@ public:
     void step_and_reset(const int32_t* d_actions, uint32_t tick_skip = 0);
     void step_and_reset_graphed(const int32_t* d_actions, uint32_t tick_skip = 0);
     void invalidate_cuda_graph() noexcept;
+
+    // Mechanic detector telemetry (Phase 5A W3).
+    // reset_mechanic_counters(): async-zero on the env stream (call at update/eval
+    // boundary, outside CUDA Graph capture; never syncs host).
+    // read_mechanic_counters(): boundary-only D2H copy + stream sync (const-safe).
+    void reset_mechanic_counters();
+    void read_mechanic_counters(MechanicEventCounters& out) const;
+    [[nodiscard]] const MechanicEventCounters* d_mechanic_counters() const noexcept;
+    [[nodiscard]] const MechanicDetectorEnvState* d_mechanic_env_state() const noexcept;
+    [[nodiscard]] const MechanicDetectorCarState* d_mechanic_car_state() const noexcept;
 
     // Runtime configuration mutators (CUDA Graph safe for weight/config updates)
     void set_state_setter_mode(StateSetterMode mode);
@@ -164,6 +175,7 @@ private:
     DeviceBuffer<uint8_t> reset_mask_;
     DeviceBuffer<curandStatePhilox4_32_10_t> rng_states_;
     DeviceEventBuffers event_buffers_;
+    MechanicDetectorBuffers detector_buffers_;
     DeviceBuffer<float> d_mutator_weights_;
     DeviceBuffer<RewardConfig> d_reward_config_;
     DeviceBuffer<TerminalConfig> d_terminal_config_;

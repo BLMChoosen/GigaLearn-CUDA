@@ -1106,6 +1106,402 @@ __device__ __forceinline__ void apply_wall_play_env(
     }
 }
 
+__device__ __forceinline__ void apply_wall_air_dribble_env(
+    rocketsim_cuda::BallStateSoA& ball,
+    rocketsim_cuda::CarStateSoA& cars,
+    uint32_t env_idx,
+    uint32_t cars_per_env,
+    curandStatePhilox4_32_10_t& rng)
+{
+    const uint8_t atk_team = (cars_per_env == 1U) ? 0U : static_cast<uint8_t>(curand(&rng) & 1U);
+    const float dir_y = (atk_team == 0U) ? 1.0f : -1.0f;
+    const float side = (curand(&rng) & 1U) ? 1.0f : -1.0f;
+
+    // Attacker on the vertical side-wall section (z in [240, 650], 17 uu off x=+-4096).
+    const float atk_z = rand_float(rng, 240.0f, 650.0f);
+    const float atk_y = rand_float(rng, -2500.0f, 2500.0f);
+    const float atk_x = side * kSafeCarWallXMax;
+    const rocketsim_cuda::Vec3 wall_up(-side, 0.0f, 0.0f);
+
+    // Climbing tangent along the wall: toward the opponent side + upward.
+    const float ty_weight = rand_float(rng, 0.55f, 0.85f);
+    const float tz_weight = sqrtf(fmaxf(1.0f - ty_weight * ty_weight, 1e-4f));
+    const rocketsim_cuda::Vec3 tangent =
+        rocketsim_cuda::Vec3(0.0f, dir_y * ty_weight, tz_weight).normalized(1e-6f);
+
+    // Ball 185-250 uu ahead/above the car, offset off the wall so |x| <= kSafeBallWallXMax.
+    const float sep = rand_float(rng, 185.0f, 250.0f);
+    const float away_frac = rand_float(rng, 0.55f, 0.78f);
+    const float tan_frac = sqrtf(fmaxf(1.0f - away_frac * away_frac, 1e-4f));
+
+    const float bx = atk_x + sep * (away_frac * wall_up.x + tan_frac * tangent.x);
+    const float by = atk_y + sep * (away_frac * wall_up.y + tan_frac * tangent.y);
+    const float bz = atk_z + sep * (away_frac * wall_up.z + tan_frac * tangent.z);
+
+    const float ball_tan_speed = rand_float(rng, 450.0f, 900.0f);
+    const float ball_away_speed = rand_float(rng, 150.0f, 450.0f);
+    const float bvx = tangent.x * ball_tan_speed + wall_up.x * ball_away_speed;
+    const float bvy = tangent.y * ball_tan_speed + wall_up.y * ball_away_speed;
+    const float bvz = tangent.z * ball_tan_speed + wall_up.z * ball_away_speed;
+
+    write_ball_state_clean(
+        ball,
+        env_idx,
+        bx, by, bz,
+        bvx, bvy, bvz,
+        rand_float(rng, -2.5f, 2.5f),
+        rand_float(rng, -2.5f, 2.5f),
+        rand_float(rng, -2.5f, 2.5f),
+        kSafeBallWallXMax);
+
+    const float car_fwd_speed = rand_float(rng, 450.0f, 1100.0f);
+    const float car_away_speed = rand_float(rng, 0.0f, 150.0f);
+    const rocketsim_cuda::Quat atk_q = basis_to_quat(tangent, wall_up);
+    const float atk_boost = rand_float(rng, 70.0f, 100.0f);
+
+    const uint32_t car_base = env_idx * cars_per_env;
+    for (uint32_t c = 0; c < cars_per_env; ++c) {
+        const uint32_t car_idx = car_base + c;
+        const uint8_t team = (cars_per_env > 1U) ? static_cast<uint8_t>(c & 1U) : 0U;
+        const uint32_t team_car_idx = (cars_per_env > 1U) ? (c / 2U) : c;
+
+        if (team == atk_team && team_car_idx == 0U) {
+            const float cvx = tangent.x * car_fwd_speed + wall_up.x * car_away_speed;
+            const float cvy = tangent.y * car_fwd_speed + wall_up.y * car_away_speed;
+            const float cvz = tangent.z * car_fwd_speed + wall_up.z * car_away_speed;
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                atk_x, atk_y, atk_z,
+                cvx, cvy, cvz,
+                atk_q,
+                0.0f, 0.0f, 0.0f,
+                atk_boost,
+                true,
+                true,
+                Float3{-side, 0.0f, 0.0f},
+                false,
+                0.0f,
+                false,
+                false,
+                kSafeCarWallXMax);
+        } else if (team == atk_team) {
+            const float cx = rand_float(rng, -1600.0f, 1600.0f);
+            const float cy = clampf(
+                atk_y - dir_y * rand_float(rng, 600.0f, 1800.0f),
+                -4700.0f,
+                4700.0f);
+            const float yaw = atan2f(by - cy, bx - cx) + rand_float(rng, -0.4f, 0.4f);
+            const float speed = rand_float(rng, 300.0f, 1100.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * speed, sinf(yaw) * speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        } else if (team_car_idx == 0U) {
+            const float cx = rand_float(rng, -1200.0f, 1200.0f);
+            const float cy = dir_y * rand_float(rng, 4400.0f, 4850.0f);
+            const float outward_yaw = (dir_y > 0.0f) ? (-0.5f * kPi) : (0.5f * kPi);
+            const float yaw = outward_yaw + rand_float(rng, -0.35f, 0.35f);
+            const float speed = rand_float(rng, 0.0f, 600.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * speed, sinf(yaw) * speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        } else {
+            const float cx = rand_float(rng, -2200.0f, 2200.0f);
+            const float cy = dir_y * rand_float(rng, 2000.0f, 3800.0f);
+            const float yaw = atan2f(by - cy, bx - cx) + rand_float(rng, -0.4f, 0.4f);
+            const float speed = rand_float(rng, 300.0f, 1100.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * speed, sinf(yaw) * speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        }
+    }
+}
+
+__device__ __forceinline__ void apply_backboard_double_tap_env(
+    rocketsim_cuda::BallStateSoA& ball,
+    rocketsim_cuda::CarStateSoA& cars,
+    uint32_t env_idx,
+    uint32_t cars_per_env,
+    curandStatePhilox4_32_10_t& rng)
+{
+    const uint8_t atk_team = (cars_per_env == 1U) ? 0U : static_cast<uint8_t>(curand(&rng) & 1U);
+    const float dir_y = (atk_team == 0U) ? 1.0f : -1.0f;
+
+    // Ball starts in flight near the backboard and is aimed to hit the backboard above the
+    // crossbar at t_hit in [0.62, 1.15] s (contact plane |y| = 5028.75).
+    const float bx = rand_float(rng, -650.0f, 650.0f);
+    const float by_abs = rand_float(rng, 4200.0f, 4700.0f);
+    const float bz0 = rand_float(rng, 760.0f, 1350.0f);
+    const float t_hit = rand_float(rng, 0.62f, 1.15f);
+    const float z_hit = rand_float(rng, 800.0f, 1300.0f);
+    const float bvx = rand_float(rng, -250.0f, 250.0f);
+
+    const float contact_y = constants::BACK_WALL_Y - constants::BALL_RADIUS;
+    const float d_y = fmaxf(contact_y - by_abs, 100.0f);
+    const float drag_comp = 1.0f + 0.015f * t_hit;
+    const float bvy_abs = d_y * drag_comp / t_hit;
+    const float bvz = (z_hit - bz0) / t_hit + 0.5f * 650.0f * t_hit;
+    const float by = dir_y * by_abs;
+    const float bvy = dir_y * bvy_abs;
+
+    write_ball_state_clean(
+        ball,
+        env_idx,
+        bx, by, bz0,
+        bvx, bvy, bvz,
+        rand_float(rng, -2.0f, 2.0f),
+        rand_float(rng, -2.0f, 2.0f),
+        rand_float(rng, -2.0f, 2.0f));
+
+    // Attacker airborne between the ball and midfield, following toward ball/backboard.
+    const float gap = rand_float(rng, 550.0f, 1000.0f);
+    const float atk_x = clampf(bx + rand_float(rng, -320.0f, 320.0f), -3600.0f, 3600.0f);
+    const float atk_y = by - dir_y * gap;
+    const float atk_z = rand_float(rng, 320.0f, 740.0f);
+    const float atk_yaw = atan2f(by - atk_y, bx - atk_x);
+    const float atk_pitch = rand_float(rng, 0.15f, 0.55f);
+    const float atk_roll = rand_float(rng, -0.25f, 0.25f);
+    const rocketsim_cuda::Quat atk_q = euler_ypr_to_quat(atk_yaw, atk_pitch, atk_roll);
+    const float atk_boost = rand_float(rng, 60.0f, 100.0f);
+
+    const float dx = bx - atk_x;
+    const float dy = by - atk_y;
+    const float dz = bz0 - atk_z;
+    const float dist_sq = dx * dx + dy * dy + dz * dz;
+    float ux = 0.0f;
+    float uy = dir_y;
+    float uz = 0.2f;
+    if (dist_sq > 1e-4f) {
+        const float inv = rsqrtf(dist_sq);
+        ux = dx * inv;
+        uy = dy * inv;
+        uz = dz * inv;
+    }
+    const float follow_speed = rand_float(rng, 700.0f, 1300.0f);
+    const float cvx = clampf(ux * follow_speed, -400.0f, 400.0f);
+    const float uy_abs = fmaxf(uy * dir_y, 0.0f);
+    // Cap the chase y-speed below the ball's so the car does not catch the ball pre-wall.
+    const float cvy_abs = fminf(
+        fmaxf(uy_abs * follow_speed, 0.30f * bvy_abs),
+        0.60f * bvy_abs);
+    const float cvy = dir_y * cvy_abs;
+    const float cvz = clampf(uz * follow_speed, -100.0f, 350.0f);
+
+    const uint32_t car_base = env_idx * cars_per_env;
+    for (uint32_t c = 0; c < cars_per_env; ++c) {
+        const uint32_t car_idx = car_base + c;
+        const uint8_t team = (cars_per_env > 1U) ? static_cast<uint8_t>(c & 1U) : 0U;
+        const uint32_t team_car_idx = (cars_per_env > 1U) ? (c / 2U) : c;
+
+        if (team == atk_team && team_car_idx == 0U) {
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                atk_x, atk_y, atk_z,
+                cvx, cvy, cvz,
+                atk_q,
+                0.0f, 0.0f, 0.0f,
+                atk_boost,
+                false,
+                false,
+                Float3{0.0f, 0.0f, 0.0f},
+                true,
+                0.2f);
+        } else if (team == atk_team) {
+            const float cx = rand_float(rng, -2200.0f, 2200.0f);
+            const float cy = dir_y * rand_float(rng, -2500.0f, -200.0f);
+            const float yaw = atan2f(by - cy, bx - cx) + rand_float(rng, -0.4f, 0.4f);
+            const float speed = rand_float(rng, 300.0f, 1000.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * speed, sinf(yaw) * speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        } else if (team_car_idx == 0U) {
+            const float cx = rand_float(rng, -900.0f, 900.0f);
+            const float cy = dir_y * rand_float(rng, 4600.0f, 4880.0f);
+            const float yaw = atan2f(by - cy, bx - cx) + rand_float(rng, -0.3f, 0.3f);
+            const float speed = rand_float(rng, 0.0f, 400.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * speed, sinf(yaw) * speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        } else {
+            const float slot = (team_car_idx % 2U == 1U) ? -1.0f : 1.0f;
+            const float cx = slot * rand_float(rng, 1400.0f, 2500.0f);
+            const float cy = dir_y * rand_float(rng, 4300.0f, 4850.0f);
+            const float yaw = atan2f(by - cy, bx - cx) + rand_float(rng, -0.35f, 0.35f);
+            const float speed = rand_float(rng, 0.0f, 500.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * speed, sinf(yaw) * speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        }
+    }
+}
+
+__device__ __forceinline__ void apply_hood_flick_musty_env(
+    rocketsim_cuda::BallStateSoA& ball,
+    rocketsim_cuda::CarStateSoA& cars,
+    uint32_t env_idx,
+    uint32_t cars_per_env,
+    curandStatePhilox4_32_10_t& rng)
+{
+    const uint8_t atk_team = (cars_per_env == 1U) ? 0U : static_cast<uint8_t>(curand(&rng) & 1U);
+    const float dir_y = (atk_team == 0U) ? 1.0f : -1.0f;
+    const bool right_variant = (curand(&rng) & 1U) != 0U;
+    const float side_bias = right_variant ? 1.0f : -1.0f;
+
+    const float atk_x = rand_float(rng, -3000.0f, 3000.0f);
+    const float atk_y = dir_y * rand_float(rng, 400.0f, 3300.0f);
+    const float speed = rand_float(rng, 600.0f, 1300.0f);
+    const float base_yaw = (dir_y > 0.0f) ? (0.5f * kPi) : (-0.5f * kPi);
+    const float atk_yaw = base_yaw + side_bias * rand_float(rng, 0.05f, 0.25f);
+    const bool suspended = (curand_uniform(&rng) < 0.25f);
+    const float atk_z = suspended ? rand_float(rng, 22.0f, 55.0f) : kCarRestZ;
+    const float atk_boost = rand_float(rng, 55.0f, 100.0f);
+
+    // Ball hovers just above the hood/logo. local_up > 38.085 + 93.25 guarantees no initial
+    // hitbox overlap, while center distance stays in ~[137, 156] uu.
+    const float local_fwd = rand_float(rng, 35.0f, 60.0f);
+    const float local_right =
+        side_bias * rand_float(rng, 5.0f, 22.0f) + rand_float(rng, -2.0f, 2.0f);
+    const float local_up = rand_float(rng, 133.5f, 142.0f);
+
+    const rocketsim_cuda::Quat atk_q = euler_ypr_to_quat(atk_yaw, 0.0f, 0.0f);
+    const rocketsim_cuda::Vec3 fwd = atk_q.forward();
+    const rocketsim_cuda::Vec3 right = atk_q.right();
+
+    const float bx = atk_x + fwd.x * local_fwd + right.x * local_right;
+    const float by = atk_y + fwd.y * local_fwd + right.y * local_right;
+    const float bz = atk_z + local_up;
+
+    const float cvx = fwd.x * speed;
+    const float cvy = fwd.y * speed;
+    const float lat_jitter = rand_float(rng, -40.0f, 40.0f);
+    const float bvx = cvx + right.x * lat_jitter;
+    const float bvy = cvy + right.y * lat_jitter;
+    const float bvz = rand_float(rng, 0.0f, 60.0f);
+
+    write_ball_state_clean(
+        ball,
+        env_idx,
+        bx, by, bz,
+        bvx, bvy, bvz,
+        rand_float(rng, -2.0f, 2.0f),
+        rand_float(rng, -2.0f, 2.0f),
+        rand_float(rng, -2.0f, 2.0f));
+
+    const uint32_t car_base = env_idx * cars_per_env;
+    for (uint32_t c = 0; c < cars_per_env; ++c) {
+        const uint32_t car_idx = car_base + c;
+        const uint8_t team = (cars_per_env > 1U) ? static_cast<uint8_t>(c & 1U) : 0U;
+        const uint32_t team_car_idx = (cars_per_env > 1U) ? (c / 2U) : c;
+
+        if (team == atk_team && team_car_idx == 0U) {
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                atk_x, atk_y, atk_z,
+                cvx, cvy, 0.0f,
+                atk_q,
+                0.0f, 0.0f, 0.0f,
+                atk_boost,
+                !suspended,
+                false,
+                Float3{0.0f, 0.0f, 0.0f},
+                suspended,
+                suspended ? 0.1f : 0.0f);
+        } else if (team == atk_team) {
+            const float cx = rand_float(rng, -2200.0f, 2200.0f);
+            const float cy = dir_y * rand_float(rng, -2800.0f, -600.0f);
+            const float yaw = atan2f(by - cy, bx - cx) + rand_float(rng, -0.4f, 0.4f);
+            const float t_speed = rand_float(rng, 300.0f, 1000.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * t_speed, sinf(yaw) * t_speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        } else {
+            float cx = rand_float(rng, -900.0f, 900.0f);
+            float cy = dir_y * rand_float(rng, 4600.0f, 4880.0f);
+            if (team_car_idx == 1U) {
+                cx = rand_float(rng, -2200.0f, -1000.0f);
+                cy = dir_y * rand_float(rng, 4300.0f, 4800.0f);
+            } else if (team_car_idx >= 2U) {
+                cx = rand_float(rng, 1000.0f, 2200.0f);
+                cy = dir_y * rand_float(rng, 4300.0f, 4800.0f);
+            }
+            const float yaw = atan2f(by - cy, bx - cx) + rand_float(rng, -0.35f, 0.35f);
+            const float o_speed = rand_float(rng, 0.0f, 400.0f);
+            const rocketsim_cuda::Quat q = euler_ypr_to_quat(yaw, 0.0f, 0.0f);
+            write_car_state_clean(
+                cars,
+                car_idx,
+                team,
+                cx, cy, kCarRestZ,
+                cosf(yaw) * o_speed, sinf(yaw) * o_speed, 0.0f,
+                q,
+                0.0f, 0.0f, 0.0f,
+                rand_float(rng, 30.0f, 80.0f),
+                true);
+        }
+    }
+}
+
 __device__ __forceinline__ void apply_replay_state_env(
     rocketsim_cuda::BallStateSoA& ball,
     rocketsim_cuda::CarStateSoA& cars,
@@ -1346,6 +1742,12 @@ __global__ void k_apply_curriculum_state_setter(
                 break;
             }
         }
+        // Weight indices 0..9 map 1:1 to StateSetterMode 0..9. Weight indices 10..12
+        // map to WallAirDribbleState/BackboardDoubleTapState/HoodFlickMustyState
+        // (enum values 11..13; enum value 10 is WeightedCurriculum itself).
+        if (selected_mode >= 10U) {
+            selected_mode += 1U;
+        }
     }
 
     switch (static_cast<StateSetterMode>(selected_mode)) {
@@ -1377,6 +1779,15 @@ __global__ void k_apply_curriculum_state_setter(
             break;
         case StateSetterMode::ReplayState:
             apply_replay_state_env(ball, cars, env_idx, cars_per_env, replay_view, local_rng);
+            break;
+        case StateSetterMode::WallAirDribbleState:
+            apply_wall_air_dribble_env(ball, cars, env_idx, cars_per_env, local_rng);
+            break;
+        case StateSetterMode::BackboardDoubleTapState:
+            apply_backboard_double_tap_env(ball, cars, env_idx, cars_per_env, local_rng);
+            break;
+        case StateSetterMode::HoodFlickMustyState:
+            apply_hood_flick_musty_env(ball, cars, env_idx, cars_per_env, local_rng);
             break;
         default:
             break;
@@ -1446,7 +1857,7 @@ void launch_apply_state_setter(
     }
 
     const uint8_t mode_u8 = static_cast<uint8_t>(mode);
-    if (mode_u8 > static_cast<uint8_t>(StateSetterMode::WeightedCurriculum)) {
+    if (mode_u8 > static_cast<uint8_t>(StateSetterMode::HoodFlickMustyState)) {
         throw std::invalid_argument("Unsupported StateSetterMode value");
     }
 

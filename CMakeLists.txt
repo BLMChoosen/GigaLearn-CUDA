@@ -125,6 +125,7 @@ if(_gigalearn_has_rocketsim EQUAL 1)
             src/action_parser.cu
             src/obs_builder.cu
             src/state_setter.cu
+            src/mechanic_detector.cu
             src/replay_setter.cu
             src/terminal_reward.cu
             src/config.cpp
@@ -366,6 +367,31 @@ if(GIGALEARN_BUILD_TESTS)
             )
         endif()
         add_test(NAME gigalearn_cuda_phase4 COMMAND gigalearn_cuda_phase4)
+
+        add_executable(gigalearn_cuda_phase5
+            tests/test_phase5.cu
+            tests/phase5_setters.cu
+            tests/phase5_detectors.cu
+        )
+        target_link_libraries(gigalearn_cuda_phase5
+            PRIVATE
+                GigaLearn::CUDA
+        )
+        if(MSVC)
+            target_compile_options(gigalearn_cuda_phase5
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
+            )
+        else()
+            target_compile_options(gigalearn_cuda_phase5
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
+            )
+        endif()
+        add_test(NAME gigalearn_cuda_phase5 COMMAND gigalearn_cuda_phase5)
+
         add_executable(gigalearn_cuda_vis_test
             tests/test_vis_sender.cpp
         )
