@@ -188,3 +188,61 @@ Mutator weights (`kickoff 0.2`, `random 0.1`, `shot_striker 0.15`, `save_defense
 (`air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `demo`) were driven entirely from
 `config.json`. Numbers use a tiny synthetic replay file and are a plumbing/stability check, not a
 convergence benchmark. Multi-GPU/NCCL throughput on 2x RTX 4000 Ada has **not** been measured yet.
+
+### Phase 4 (`v1.1.0`) Real-Replay + Live Supervisor Local Validation (RTX 5060, `2026-12-22`)
+
+**Real Kaggle replay slice -> GLR1:** 8 real 1v1 replays (229-250 KB each) were extracted from the
+`rolvarild/high-level-rocket-league-replay-dataset` Kaggle archive (~154.7 GB bundle; only a small
+slice was downloaded via the public dataset API) and converted through the new `rrrocket` path in
+`tools/prepare_replays.py`:
+
+```powershell
+$env:RRROCKET = "C:\...\rrrocket.exe"
+python tools\prepare_replays.py --input "replays\*.replay" --mode 1v1 --output ssl_1v1_real.bin
+python tools\prepare_replays.py --inspect ssl_1v1_real.bin
+```
+
+Result: `26,184` real states (`37` floats/state, `3,875,296` bytes), all 5 buckets populated:
+`ground=12,906 (49.3%)`, `aerial=5,190 (19.8%)`, `wall=5,720 (21.8%)`, `save=1,350 (5.2%)`,
+`pre_goal=1,018 (3.9%)`; `max_quat_norm_error=1.19e-07`, `ball_z_range=[92.8, 1950.0]`,
+`ball_speed_max=3840.9`.
+
+**Live harness + supervisor + RocketSimVis run:** `1v1`, `N=512`, `T=64`, `mb=8192`, `epochs=2`,
+`512x2` MLP + LayerNorm, `--cuda-graph --self-play --elo --state-setter weighted
+--replay-file ssl_1v1_real.bin --config config.json --metrics-file metrics.jsonl --hidden-dim 512
+--layer-norm --render-env 0 --render-fps 20`, with `tools/supervisor.py --mode rule
+--cooldown-updates 8 --poll-seconds 1.5` running concurrently:
+
+| Metric | Result |
+| :--- | :--- |
+| Steps / updates | `2,097,152` agent steps / `37` updates (~25 s wall) |
+| Live config hot-reload | `active_config_version` in metrics: `1 -> 2 -> 3 -> 4` (supervisor made 4 edits; 2 noop, 4 cooldown) |
+| PPO health | `nan_count = 0` across all rows; all 25 metrics keys present; `explained_variance` final `0.838` |
+| Curriculum signal | `aerial_touch_pct` up to **`59.42%`**; `mean_reward` final `+0.0100`; goals scored every update |
+| Throughput | final `sps_env = 828,886` (typical `400k-780k` incl. self-play/ELO bursts), final `sps_train = 244,646` agent/s |
+| VRAM | `55.6 MiB` allocated / `1,659.8 MiB` driver used |
+| `RocketSimVis` UDP live stream | `39` packets received on loopback, `0` JSON parse errors: `gamemode=soccar`, `2` cars with teams `[0, 1]`, `34` boost pads |
+| Artifacts | checkpoints + `ckpt/best` + `rollback_state.json`, `10` saved policy-version snapshots, `decision_log.md` |
+
+**ELO / win-rate validation run:** `1v1`, `N=512`, `T=64`, `512x2` + LayerNorm, `--cuda-graph
+--self-play --elo --elo-interval 4 --elo-envs 64 --elo-steps 512 --version-every-updates 4`,
+`1,048,576` steps (`17` updates): `elo` moved `1000 -> 992 -> 984.37 -> 977.09` with
+`win_rate_vs_snapshots=0.0` on evaluation updates (new policy losing to the kickoff snapshot, as
+expected early), `nan_count=0`, `goals_per_min` max `1.126`, `touches_per_min` max `5.85`,
+`aerial_touch_pct` max `68.08%`, final `sps_train = 238,558` agent/s.
+
+**Supervisor mode + rollback validation (actual CLI):**
+
+- `--mode llm --api-base http://127.0.0.1:<port>/v1` against a local OpenAI-compatible mock:
+  applied `reward_weights.air_touch 0.5 -> 0.55` and `mutator_weights.aerial 0.16 -> 0.20`, rejected
+  an unknown parameter, bumped config version `1 -> 2`, logged `action=edit`.
+- `--mode llm --opencode-cmd ...`: applied `ppo.lr 0.0003 -> 0.00035` (version `2`).
+- `--dry-run`: logged `[DRY-RUN] action=edit` without mutating `config.json`.
+- `--mode rule` with synthetic ELO drop `1020 -> 975` (threshold `15`): CLI emitted `action=rollback`,
+  restored `prev_config` (`version=1`, `lr=0.0003`), wrote `rollback_request.json`
+  (`target=best`, `request_id=1`), and logged the rollback reason.
+
+**Tests / CI:** local CTest `4/4` (`TORCH=OFF`) and `6/6` (`TORCH=ON`), `pytest tests/python`
+`13/13`. Hosted Windows CI `build-core-no-torch` passes after adding the CUDA 13 `crt` + `nvvm`
+subpackages; hosted Linux CI (`nvidia/cuda:13.4.1-devel-ubuntu24.04`) compile-validates the full
+Linux preset with LibTorch `2.16.0+cu134` + NCCL `ON`.

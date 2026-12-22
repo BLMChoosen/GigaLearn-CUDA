@@ -79,6 +79,8 @@ One JSON object per update (rank 0 only) with reward-invariant fields: `goals_pe
 
 64-byte little-endian header (`"GLR1"`, `version=1`, `cars_per_env`, `total_states`,
 `floats_per_state`, 5 bucket offsets + counts in states, reserved) followed by `float32` states:
-`ball(pos3, vel3, ang_vel3)` + per car `(pos3, vel3, quat4, ang_vel3, boost)`. Buckets: `ground`,
-`aerial`, `wall`, `save`, `pre_goal`. Create with `tools/prepare_replays.py`
-(`--generate-synthetic N` for tests).
+`ball(pos3, vel3, ang_vel3)` + per car `(pos3, vel3, quat wxyz, ang_vel3, boost)`. Buckets: `ground`,
+`aerial`, `wall`, `save`, `pre_goal`. Cars are ordered by team (blue/team 0 first, then orange/team 1).
+Create with `tools/prepare_replays.py` (`--generate-synthetic N` for tests, `.npy`/`.npz`, or raw
+`.replay` through `rrrocket` when `RRROCKET=/path/to/rrrocket` or `rrrocket` is on `PATH`, or
+`carball` if installed).

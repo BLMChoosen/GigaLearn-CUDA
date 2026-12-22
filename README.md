@@ -35,7 +35,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. Physics Engine** | [`RocketSim`](../RocketSim) (`rocketsim-cuda` `v0.1.10`) | C++20 + CUDA SoA physics (`SimContext`, Soccar 1v0–3v3, 4-wheel suspension, boost pads, `GameEventTracker`, goal-mouth SDF fix in `0.1.10`) | Multi-arena GPU stepping + zero-copy device pointers |
 | **2. Python RL Layer** | [`RLGym-CUDA`](../RLGym-CUDA) (`rlgym-cuda` `v0.2.0`) | Python `3.14` + PyTorch `2.11.0+cu128` zero-copy DLPack wrapper matching `RLGym v2` | Up to **`5.08M` env/s** (`1v1`, 3-segment CUDA Graphs) and **`~180k–190k` agent/s** end-to-end PPO (`1v0`, RTX 5060) |
-| **3. Native C++ Trainer** | **`GigaLearn-CUDA`** (`v1.1.0`, SSL Harness) | Native C++20 + CUDA `13.4` + LibTorch `2.16.0+cu134` zero-copy PPO engine directly consuming `SimContext` SoA pointers without Python | **`5.57M` env/s** (`1v1`, `11.14M` agent/s) monolithic CUDA Graph rollout; **`609k` overall agent/s** (`1v0`, `26,126` goals in `34.4 s`) & **`629k` overall agent/s** (`1v1`) PPO on RTX 5060 (`sm_120`); CTest `4/4` (`TORCH=OFF`) & `6/6` (`TORCH=ON`) passing; `pytest tests/python` `12/12` |
+| **3. Native C++ Trainer** | **`GigaLearn-CUDA`** (`v1.1.0`, SSL Harness) | Native C++20 + CUDA `13.4` + LibTorch `2.16.0+cu134` zero-copy PPO engine directly consuming `SimContext` SoA pointers without Python | **`5.57M` env/s** (`1v1`, `11.14M` agent/s) monolithic CUDA Graph rollout; **`609k` overall agent/s** (`1v0`, `26,126` goals in `34.4 s`) & **`629k` overall agent/s** (`1v1`) PPO on RTX 5060 (`sm_120`); CTest `4/4` (`TORCH=OFF`) & `6/6` (`TORCH=ON`) passing; `pytest tests/python` `13/13` |
 
 ### Reference Oracles (Strictly Read-Only)
 
@@ -102,12 +102,12 @@
 ## Phase 4 (`v1.1.0`) - SSL Harness, Aerial Curriculum, LLM Supervisor & Linux Multi-GPU
 
 - **Aerial curriculum (GPU, Philox, CUDA-Graph safe):** `ShotStrikerState`, `SaveDefenseState`, `AerialState`, `AirDribbleSetupState`, `DoubleTapSetupState`, `WallPlayState` next to Kickoff/Fuzzed/Random. `--state-setter weighted` samples a mutator per reset on the device from `mutator_weights`.
-- **`ReplayStateSetter`:** flat `GLR1` binary (`ground|aerial|wall|save|pre_goal` buckets) uploaded once to VRAM (`--replay-file`); built with `tools/prepare_replays.py` (`.npy/.npz/.replay` or `--generate-synthetic N`).
+- **`ReplayStateSetter`:** flat `GLR1` binary (`ground|aerial|wall|save|pre_goal` buckets) uploaded once to VRAM (`--replay-file`); built with `tools/prepare_replays.py` (`.replay` via `rrrocket`/`carball`, `.npy/.npz`, or `--generate-synthetic N`). Real 8-replay Kaggle slice validated: `26,184` states across all 5 buckets.
 - **New fused rewards (runtime weights):** `AirTouch`, `AirDribble`, `BallSpeed`, `BoostPickup`, `SaveBoost`, `Demo`, plus configurable `ZeroSum` / team `Spirit` for 2v2/3v3.
 - **Configurable network:** `--hidden-dim 256|512|1024`, `--num-layers`, `--layer-norm` (defaults stay `256x256`, checkpoint compatible).
 - **Dynamic `config.json` (`--config`):** lightweight C++ JSON parser, strict validation/clamping (`NaN`/`Inf` rejected), hot-reload between updates. See [docs/CONFIG_SCHEMA.md](docs/CONFIG_SCHEMA.md).
-- **Reward-invariant `metrics.jsonl` (`--metrics-file`)** and **`tools/supervisor.py`** (cooldown, 1-2 small edits per window, `decision_log.md`, auto-rollback to the best-ELO checkpoint, `--dry-run`/rule/LLM modes).
-- **Linux + multi-GPU:** POSIX `RocketSimVis` sockets, `linux-x64-ninja-release[-torch]` presets, `device_id` everywhere, optional NCCL (`-DGIGALEARN_ENABLE_NCCL=ON`, no-op when OFF), `--rank/--local-rank/--world-size`. See [docs/DEPLOY_LINUX_MULTIGPU.md](docs/DEPLOY_LINUX_MULTIGPU.md).
+- **Reward-invariant `metrics.jsonl` (`--metrics-file`)** and **`tools/supervisor.py`** (cooldown, 1-2 small edits per window, `decision_log.md`, auto-rollback to the best-ELO checkpoint, `--dry-run`/rule/LLM modes). Live validation: supervisor applied 4 hot-reloaded config versions during a 2.1M-step run (`nan_count=0`, `aerial_touch_pct` up to `59.4%`, 39 valid live `RocketSimVis` UDP packets).
+- **Linux + multi-GPU:** POSIX `RocketSimVis` sockets, `linux-x64-ninja-release[-torch]` presets, `device_id` everywhere, optional NCCL (`-DGIGALEARN_ENABLE_NCCL=ON`, no-op when OFF), `--rank/--local-rank/--world-size`, and one-command `tools/setup_linux_server.sh`. See [docs/DEPLOY_LINUX_MULTIGPU.md](docs/DEPLOY_LINUX_MULTIGPU.md).
 
 ```powershell
 python tools\prepare_replays.py --generate-synthetic 4000 --mode 1v1 --output synth.bin
@@ -117,7 +117,7 @@ python tools\prepare_replays.py --generate-synthetic 4000 --mode 1v1 --output sy
 python -m pytest tests\python -q
 ```
 
-CTest: `4/4` (`TORCH=OFF`, adds `gigalearn_cuda_phase4`) and `6/6` (`TORCH=ON`, adds `gigalearn_cuda_phase4_torch`); `pytest tests/python` `12/12`.
+CTest: `4/4` (`TORCH=OFF`, adds `gigalearn_cuda_phase4`) and `6/6` (`TORCH=ON`, adds `gigalearn_cuda_phase4_torch`); `pytest tests/python` `13/13` (includes rrrocket real-replay extraction).
 
 ---
 
