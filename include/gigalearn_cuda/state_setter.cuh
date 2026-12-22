@@ -21,10 +21,13 @@ enum class StateSetterMode : uint8_t {
     DoubleTapSetupState = 7,
     WallPlayState = 8,
     ReplayState = 9,
-    WeightedCurriculum = 10
+    WeightedCurriculum = 10,
+    WallAirDribbleState = 11,
+    BackboardDoubleTapState = 12,
+    HoodFlickMustyState = 13
 };
 
-inline constexpr uint32_t kNumMutators = 10; // indices 0..9 above
+inline constexpr uint32_t kNumMutators = 13; // indices 0..12
 
 struct MutatorWeights {
     float weights[kNumMutators] = {
@@ -37,7 +40,10 @@ struct MutatorWeights {
         0.0f, // 6: air_dribble
         0.0f, // 7: double_tap
         0.0f, // 8: wall_play
-        0.0f  // 9: replay
+        0.0f, // 9: replay
+        0.0f, // 10: wall_air_dribble
+        0.0f, // 11: backboard_double_tap
+        0.0f  // 12: hood_flick_musty
     };
 };
 

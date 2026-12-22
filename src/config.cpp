@@ -683,11 +683,18 @@ void clamp_dynamic_config(DynamicConfig& cfg) {
     mw.double_tap = clamp_finite(mw.double_tap, 0.0f, 100.0f, "mutator_weights.double_tap");
     mw.wall_play = clamp_finite(mw.wall_play, 0.0f, 100.0f, "mutator_weights.wall_play");
     mw.replay = clamp_finite(mw.replay, 0.0f, 100.0f, "mutator_weights.replay");
+    mw.wall_air_dribble = clamp_finite(
+        mw.wall_air_dribble, 0.0f, 100.0f, "mutator_weights.wall_air_dribble");
+    mw.backboard_double_tap = clamp_finite(
+        mw.backboard_double_tap, 0.0f, 100.0f, "mutator_weights.backboard_double_tap");
+    mw.hood_flick_musty = clamp_finite(
+        mw.hood_flick_musty, 0.0f, 100.0f, "mutator_weights.hood_flick_musty");
 
     const float mutator_sum =
         mw.kickoff + mw.fuzzed_kickoff + mw.random + mw.shot_striker +
         mw.save_defense + mw.aerial + mw.air_dribble + mw.double_tap +
-        mw.wall_play + mw.replay;
+        mw.wall_play + mw.replay + mw.wall_air_dribble +
+        mw.backboard_double_tap + mw.hood_flick_musty;
     if (mutator_sum <= 0.0f) {
         mw.kickoff = 1.0f;
     }
@@ -724,6 +731,19 @@ void clamp_dynamic_config(DynamicConfig& cfg) {
 
     auto& ppo = cfg.ppo;
     ppo.lr = clamp_finite(ppo.lr, 1e-6, 1e-2, "ppo.lr");
+    auto clamp_optional_lr = [](double& value, const char* name) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument(std::string("Non-finite value for config field: ") + name);
+        }
+        if (value < 0.0) {
+            value = -1.0; // negative sentinel => inherit ppo.lr
+        } else {
+            value = std::clamp(value, 1e-6, 1e-2);
+        }
+    };
+    clamp_optional_lr(ppo.policy_lr, "ppo.policy_lr");
+    clamp_optional_lr(ppo.critic_lr, "ppo.critic_lr");
+    clamp_optional_lr(ppo.shared_head_lr, "ppo.shared_head_lr");
     ppo.ent_coef = clamp_finite(ppo.ent_coef, 0.0f, 0.2f, "ppo.ent_coef");
     ppo.gamma = clamp_finite(ppo.gamma, 0.80f, 0.9999f, "ppo.gamma");
     ppo.gae_lambda = clamp_finite(ppo.gae_lambda, 0.50f, 1.0f, "ppo.gae_lambda");
@@ -761,6 +781,9 @@ DynamicConfig parse_dynamic_config_json(const std::string& json_str) {
         read_float_field(*mw_obj, "double_tap", mw.double_tap);
         read_float_field(*mw_obj, "wall_play", mw.wall_play);
         read_float_field(*mw_obj, "replay", mw.replay);
+        read_float_field(*mw_obj, "wall_air_dribble", mw.wall_air_dribble);
+        read_float_field(*mw_obj, "backboard_double_tap", mw.backboard_double_tap);
+        read_float_field(*mw_obj, "hood_flick_musty", mw.hood_flick_musty);
     }
 
     if (const auto* rbw_obj = require_object_if_present(root, "replay_bucket_weights")) {
@@ -798,6 +821,9 @@ DynamicConfig parse_dynamic_config_json(const std::string& json_str) {
     if (const auto* ppo_obj = require_object_if_present(root, "ppo")) {
         auto& ppo = cfg.ppo;
         read_double_field(*ppo_obj, "lr", ppo.lr);
+        read_double_field(*ppo_obj, "policy_lr", ppo.policy_lr);
+        read_double_field(*ppo_obj, "critic_lr", ppo.critic_lr);
+        read_double_field(*ppo_obj, "shared_head_lr", ppo.shared_head_lr);
         read_float_field(*ppo_obj, "ent_coef", ppo.ent_coef);
         read_float_field(*ppo_obj, "gamma", ppo.gamma);
         read_float_field(*ppo_obj, "gae_lambda", ppo.gae_lambda);
@@ -878,6 +904,9 @@ std::string serialize_dynamic_config_json(const DynamicConfig& cfg, bool pretty)
         mw.emplace("double_tap", json::JsonValue(float_for_json(cfg.mutator_weights.double_tap)));
         mw.emplace("wall_play", json::JsonValue(float_for_json(cfg.mutator_weights.wall_play)));
         mw.emplace("replay", json::JsonValue(float_for_json(cfg.mutator_weights.replay)));
+        mw.emplace("wall_air_dribble", json::JsonValue(float_for_json(cfg.mutator_weights.wall_air_dribble)));
+        mw.emplace("backboard_double_tap", json::JsonValue(float_for_json(cfg.mutator_weights.backboard_double_tap)));
+        mw.emplace("hood_flick_musty", json::JsonValue(float_for_json(cfg.mutator_weights.hood_flick_musty)));
         root.emplace("mutator_weights", json::JsonValue(std::move(mw)));
     }
 
@@ -921,6 +950,18 @@ std::string serialize_dynamic_config_json(const DynamicConfig& cfg, bool pretty)
             throw std::invalid_argument("Cannot serialize non-finite ppo.lr");
         }
         ppo.emplace("lr", json::JsonValue(cfg.ppo.lr));
+        for (const auto& [key, value] : {
+                 std::pair<const char*, double>{"policy_lr", cfg.ppo.policy_lr},
+                 std::pair<const char*, double>{"critic_lr", cfg.ppo.critic_lr},
+                 std::pair<const char*, double>{"shared_head_lr", cfg.ppo.shared_head_lr}}) {
+            if (value >= 0.0) {
+                if (!std::isfinite(value)) {
+                    throw std::invalid_argument(
+                        std::string("Cannot serialize non-finite ppo.") + key);
+                }
+                ppo.emplace(key, json::JsonValue(value));
+            }
+        }
         ppo.emplace("ent_coef", json::JsonValue(float_for_json(cfg.ppo.ent_coef)));
         ppo.emplace("gamma", json::JsonValue(float_for_json(cfg.ppo.gamma)));
         ppo.emplace("gae_lambda", json::JsonValue(float_for_json(cfg.ppo.gae_lambda)));
@@ -1015,6 +1056,9 @@ PackedDynamicConfig pack_dynamic_config(
     out.mutator_weights[7] = cfg.mutator_weights.double_tap;
     out.mutator_weights[8] = cfg.mutator_weights.wall_play;
     out.mutator_weights[9] = cfg.mutator_weights.replay;
+    out.mutator_weights[10] = cfg.mutator_weights.wall_air_dribble;
+    out.mutator_weights[11] = cfg.mutator_weights.backboard_double_tap;
+    out.mutator_weights[12] = cfg.mutator_weights.hood_flick_musty;
 
     out.replay_bucket_weights[0] = cfg.replay_bucket_weights.ground;
     out.replay_bucket_weights[1] = cfg.replay_bucket_weights.aerial;
@@ -1042,6 +1086,9 @@ PackedDynamicConfig pack_dynamic_config(
     out.reward_opponent_scale = cfg.reward_weights.opponent_scale;
 
     out.ppo_lr = cfg.ppo.lr;
+    out.ppo_policy_lr = cfg.ppo.policy_lr;
+    out.ppo_critic_lr = cfg.ppo.critic_lr;
+    out.ppo_shared_head_lr = cfg.ppo.shared_head_lr;
     out.ppo_ent_coef = cfg.ppo.ent_coef;
     out.ppo_gamma = cfg.ppo.gamma;
     out.ppo_gae_lambda = cfg.ppo.gae_lambda;
@@ -1073,6 +1120,9 @@ DynamicConfig unpack_dynamic_config(const PackedDynamicConfig& packed) {
     cfg.mutator_weights.double_tap = packed.mutator_weights[7];
     cfg.mutator_weights.wall_play = packed.mutator_weights[8];
     cfg.mutator_weights.replay = packed.mutator_weights[9];
+    cfg.mutator_weights.wall_air_dribble = packed.mutator_weights[10];
+    cfg.mutator_weights.backboard_double_tap = packed.mutator_weights[11];
+    cfg.mutator_weights.hood_flick_musty = packed.mutator_weights[12];
 
     cfg.replay_bucket_weights.ground = packed.replay_bucket_weights[0];
     cfg.replay_bucket_weights.aerial = packed.replay_bucket_weights[1];
@@ -1101,6 +1151,9 @@ DynamicConfig unpack_dynamic_config(const PackedDynamicConfig& packed) {
     cfg.reward_weights.opponent_scale = packed.reward_opponent_scale;
 
     cfg.ppo.lr = packed.ppo_lr;
+    cfg.ppo.policy_lr = packed.ppo_policy_lr;
+    cfg.ppo.critic_lr = packed.ppo_critic_lr;
+    cfg.ppo.shared_head_lr = packed.ppo_shared_head_lr;
     cfg.ppo.ent_coef = packed.ppo_ent_coef;
     cfg.ppo.gamma = packed.ppo_gamma;
     cfg.ppo.gae_lambda = packed.ppo_gae_lambda;
@@ -1131,6 +1184,9 @@ MutatorWeights to_mutator_weights(const DynamicConfig& cfg) noexcept {
     out.weights[7] = cfg.mutator_weights.double_tap;
     out.weights[8] = cfg.mutator_weights.wall_play;
     out.weights[9] = cfg.mutator_weights.replay;
+    out.weights[10] = cfg.mutator_weights.wall_air_dribble;
+    out.weights[11] = cfg.mutator_weights.backboard_double_tap;
+    out.weights[12] = cfg.mutator_weights.hood_flick_musty;
     return out;
 }
 

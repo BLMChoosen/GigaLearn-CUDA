@@ -85,6 +85,9 @@ struct DynamicMutatorWeightsConfig {
     float double_tap = 0.0f;
     float wall_play = 0.0f;
     float replay = 0.0f;
+    float wall_air_dribble = 0.0f;
+    float backboard_double_tap = 0.0f;
+    float hood_flick_musty = 0.0f;
 };
 
 struct DynamicReplayBucketWeightsConfig {
@@ -119,6 +122,11 @@ struct DynamicRewardWeightsConfig {
 
 struct DynamicPPOConfig {
     double lr = 3e-4;
+    // Optional per-model learning rates. Negative sentinel (-1.0) = inherit `lr`.
+    // Values are clamped to [1e-6, 1e-2] when >= 0.
+    double policy_lr = -1.0;
+    double critic_lr = -1.0;
+    double shared_head_lr = -1.0;
     float ent_coef = 0.01f;
     float gamma = 0.99f;
     float gae_lambda = 0.95f;
@@ -165,8 +173,9 @@ struct PackedDynamicConfig {
     int64_t rollback_request_id = 0;
     int64_t active_config_version = 1;
 
-    float mutator_weights[10] = {
-        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float mutator_weights[13] = {
+        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f};
     float replay_bucket_weights[5] = {0.2f, 0.25f, 0.2f, 0.2f, 0.15f};
 
     float reward_goal = 10.0f;
@@ -189,6 +198,9 @@ struct PackedDynamicConfig {
     float reward_opponent_scale = 1.0f;
 
     double ppo_lr = 3e-4;
+    double ppo_policy_lr = -1.0;
+    double ppo_critic_lr = -1.0;
+    double ppo_shared_head_lr = -1.0;
     float ppo_ent_coef = 0.01f;
     float ppo_gamma = 0.99f;
     float ppo_gae_lambda = 0.95f;
