@@ -22,6 +22,29 @@
         "GIGALEARN_ENABLE_TORCH": "ON",
         "CMAKE_PREFIX_PATH": "C:/libtorch-cu134"
       }
+    },
+    {
+      "name": "linux-x64-ninja-release",
+      "displayName": "Linux x64 Ninja Release (CUDA sm_89)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x64-ninja-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "GIGALEARN_ENABLE_TORCH": "OFF"
+      }
+    },
+    {
+      "name": "linux-x64-ninja-release-torch",
+      "displayName": "Linux x64 Ninja Release (CUDA sm_89 + LibTorch)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x64-ninja-release-torch",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "GIGALEARN_ENABLE_TORCH": "ON",
+        "GIGALEARN_ENABLE_NCCL": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -32,6 +55,14 @@
     {
       "name": "win-x64-ninja-release-torch",
       "configurePreset": "win-x64-ninja-release-torch"
+    },
+    {
+      "name": "linux-x64-ninja-release",
+      "configurePreset": "linux-x64-ninja-release"
+    },
+    {
+      "name": "linux-x64-ninja-release-torch",
+      "configurePreset": "linux-x64-ninja-release-torch"
     }
   ],
   "testPresets": [
@@ -45,6 +76,20 @@
     {
       "name": "win-x64-ninja-release-torch",
       "configurePreset": "win-x64-ninja-release-torch",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x64-ninja-release",
+      "configurePreset": "linux-x64-ninja-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x64-ninja-release-torch",
+      "configurePreset": "linux-x64-ninja-release-torch",
       "output": {
         "outputOnFailure": true
       }

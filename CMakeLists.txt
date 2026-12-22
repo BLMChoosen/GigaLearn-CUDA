@@ -4,7 +4,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
     set(CMAKE_CUDA_ARCHITECTURES "120" CACHE STRING "CUDA architectures")
 endif()
 
-project(GigaLearn-CUDA VERSION 1.0.0 LANGUAGES CXX CUDA)
+project(GigaLearn-CUDA VERSION 1.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,6 +15,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 
 option(GIGALEARN_ENABLE_TORCH "Enable LibTorch integration" OFF)
+option(GIGALEARN_ENABLE_NCCL "Enable NCCL multi-GPU support" OFF)
 option(GIGALEARN_BUILD_TESTS "Build GigaLearn-CUDA tests" ON)
 option(GIGALEARN_BUILD_BENCHMARKS "Build GigaLearn-CUDA benchmarks" ON)
 set(GIGALEARN_ROCKETSIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../RocketSim" CACHE PATH "Path to RocketSim-CUDA repository")
@@ -25,7 +26,7 @@ find_package(CUDAToolkit REQUIRED)
 
 set(_gigalearn_rocketsim_selected "OFF")
 set(_gigalearn_rocketsim_cmakelists "${GIGALEARN_ROCKETSIM_DIR}/CMakeLists.txt")
-set(_gigalearn_rocketsim_prebuilt_lib "${GIGALEARN_ROCKETSIM_DIR}/build/rocketsim_cuda_core.lib")
+set(_gigalearn_rocketsim_prebuilt_lib "${GIGALEARN_ROCKETSIM_DIR}/build/${CMAKE_STATIC_LIBRARY_PREFIX}rocketsim_cuda_core${CMAKE_STATIC_LIBRARY_SUFFIX}")
 set(_gigalearn_rocketsim_include_dir "${GIGALEARN_ROCKETSIM_DIR}/include")
 
 if(GIGALEARN_ROCKETSIM_MODE STREQUAL "AUTO")
@@ -110,6 +111,12 @@ if(MSVC)
             $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
             $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
     )
+else()
+    target_compile_options(gigalearn_cuda_core
+        PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
+    )
 endif()
 
 if(_gigalearn_has_rocketsim EQUAL 1)
@@ -118,7 +125,9 @@ if(_gigalearn_has_rocketsim EQUAL 1)
             src/action_parser.cu
             src/obs_builder.cu
             src/state_setter.cu
+            src/replay_setter.cu
             src/terminal_reward.cu
+            src/config.cpp
             src/env_set.cu
             src/rocketsimvis_sender.cpp
     )
@@ -232,6 +241,7 @@ if(GIGALEARN_ENABLE_TORCH AND _gigalearn_has_rocketsim EQUAL 1)
         src/welford_stat.cpp
         src/ppo_learner.cpp
         src/policy_version_manager.cpp
+        src/distributed.cpp
         src/learner.cpp
     )
     add_library(GigaLearn::Torch ALIAS gigalearn_cuda_torch)
@@ -244,10 +254,26 @@ if(GIGALEARN_ENABLE_TORCH AND _gigalearn_has_rocketsim EQUAL 1)
     if(DEFINED TORCH_INCLUDE_DIRS)
         target_include_directories(gigalearn_cuda_torch PUBLIC ${TORCH_INCLUDE_DIRS})
     endif()
+    if(GIGALEARN_ENABLE_NCCL)
+        find_path(NCCL_INCLUDE_DIR nccl.h)
+        find_library(NCCL_LIBRARY nccl)
+        if(NOT NCCL_INCLUDE_DIR OR NOT NCCL_LIBRARY)
+            message(FATAL_ERROR "GIGALEARN_ENABLE_NCCL=ON requested, but NCCL (nccl.h / libnccl) was not found.")
+        endif()
+        target_compile_definitions(gigalearn_cuda_torch PUBLIC GIGALEARN_ENABLE_NCCL=1)
+        target_include_directories(gigalearn_cuda_torch PUBLIC ${NCCL_INCLUDE_DIR})
+        target_link_libraries(gigalearn_cuda_torch PUBLIC ${NCCL_LIBRARY})
+        message(STATUS "GigaLearn-CUDA: NCCL enabled (include=${NCCL_INCLUDE_DIR}, lib=${NCCL_LIBRARY})")
+    endif()
     if(MSVC)
         target_compile_options(gigalearn_cuda_torch
             PUBLIC
                 $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+        )
+    else()
+        target_compile_options(gigalearn_cuda_torch
+            PUBLIC
+                $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
         )
     endif()
 
@@ -262,6 +288,11 @@ if(GIGALEARN_ENABLE_TORCH AND _gigalearn_has_rocketsim EQUAL 1)
         target_compile_options(gigalearn_cuda_train
             PRIVATE
                 $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+        )
+    else()
+        target_compile_options(gigalearn_cuda_train
+            PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
         )
     endif()
     gigalearn_copy_torch_dlls(gigalearn_cuda_train)
@@ -282,6 +313,12 @@ if(GIGALEARN_BUILD_TESTS)
                 $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
                 $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
         )
+    else()
+        target_compile_options(gigalearn_cuda_smoke
+            PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
+        )
     endif()
     add_test(NAME gigalearn_cuda_smoke COMMAND gigalearn_cuda_smoke)
 
@@ -299,9 +336,36 @@ if(GIGALEARN_BUILD_TESTS)
                     $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
                     $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
             )
+        else()
+            target_compile_options(gigalearn_cuda_parity
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
+            )
         endif()
         add_test(NAME gigalearn_cuda_parity COMMAND gigalearn_cuda_parity)
 
+        add_executable(gigalearn_cuda_phase4
+            tests/test_phase4.cu
+        )
+        target_link_libraries(gigalearn_cuda_phase4
+            PRIVATE
+                GigaLearn::CUDA
+        )
+        if(MSVC)
+            target_compile_options(gigalearn_cuda_phase4
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
+            )
+        else()
+            target_compile_options(gigalearn_cuda_phase4
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
+            )
+        endif()
+        add_test(NAME gigalearn_cuda_phase4 COMMAND gigalearn_cuda_phase4)
         add_executable(gigalearn_cuda_vis_test
             tests/test_vis_sender.cpp
         )
@@ -313,6 +377,11 @@ if(GIGALEARN_BUILD_TESTS)
             target_compile_options(gigalearn_cuda_vis_test
                 PRIVATE
                     $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
+            )
+        else()
+            target_compile_options(gigalearn_cuda_vis_test
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
             )
         endif()
         add_test(NAME gigalearn_cuda_vis_test COMMAND gigalearn_cuda_vis_test)
@@ -330,9 +399,34 @@ if(GIGALEARN_BUILD_TESTS)
                     PRIVATE
                         $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
                 )
+            else()
+                target_compile_options(gigalearn_cuda_torch_test
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                )
             endif()
             gigalearn_copy_torch_dlls(gigalearn_cuda_torch_test)
             add_test(NAME gigalearn_cuda_torch_test COMMAND gigalearn_cuda_torch_test)
+            add_executable(gigalearn_cuda_phase4_torch
+                tests/test_phase4_torch.cpp
+            )
+            target_link_libraries(gigalearn_cuda_phase4_torch
+                PRIVATE
+                    GigaLearn::Torch
+            )
+            if(MSVC)
+                target_compile_options(gigalearn_cuda_phase4_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+                )
+            else()
+                target_compile_options(gigalearn_cuda_phase4_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                )
+            endif()
+            gigalearn_copy_torch_dlls(gigalearn_cuda_phase4_torch)
+            add_test(NAME gigalearn_cuda_phase4_torch COMMAND gigalearn_cuda_phase4_torch)
         endif()
     endif()
 endif()
@@ -350,6 +444,12 @@ if(GIGALEARN_BUILD_BENCHMARKS AND _gigalearn_has_rocketsim EQUAL 1)
             PRIVATE
                 $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
                 $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
+        )
+    else()
+        target_compile_options(gigalearn_cuda_bench
+            PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
         )
     endif()
 endif()
