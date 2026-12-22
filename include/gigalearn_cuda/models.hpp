@@ -21,7 +21,9 @@ enum class ModelActivationType {
     ReLU,
     LeakyReLU,
     Sigmoid,
-    Tanh
+    Tanh,
+    SiLU,
+    GELU
 };
 
 enum class ModelInitType {
@@ -37,6 +39,9 @@ struct PartialModelConfig {
     bool add_layer_norm = false;
     bool add_output_layer = true;
     double adam_eps = 1e-5;
+    // Residual skip connections on hidden layers whose input width == output width
+    // and that are not the first hidden layer (y = x + Act(LayerNorm?(Linear(x)))).
+    bool residual = false;
 
     [[nodiscard]] bool is_valid() const noexcept {
         if (layer_sizes.empty()) {

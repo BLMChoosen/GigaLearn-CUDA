@@ -38,9 +38,75 @@ void add_activation_module(torch::nn::Sequential& seq, ModelActivationType type)
     case ModelActivationType::Tanh:
         seq->push_back(torch::nn::Tanh());
         return;
+    case ModelActivationType::SiLU:
+        seq->push_back(torch::nn::SiLU());
+        return;
+    case ModelActivationType::GELU:
+        seq->push_back(torch::nn::GELU());
+        return;
     }
     throw std::invalid_argument("Unknown ModelActivationType");
 }
+
+class ActivationImpl : public torch::nn::Module {
+public:
+    explicit ActivationImpl(ModelActivationType type) : type_(type) {}
+
+    torch::Tensor forward(torch::Tensor input) {
+        switch (type_) {
+        case ModelActivationType::ReLU:
+            return torch::relu(input);
+        case ModelActivationType::LeakyReLU:
+            return torch::leaky_relu(input, 0.01);
+        case ModelActivationType::Sigmoid:
+            return torch::sigmoid(input);
+        case ModelActivationType::Tanh:
+            return torch::tanh(input);
+        case ModelActivationType::SiLU:
+            return torch::silu(input);
+        case ModelActivationType::GELU:
+            return torch::gelu(input);
+        }
+        throw std::invalid_argument("Unknown ModelActivationType");
+    }
+
+private:
+    ModelActivationType type_;
+};
+TORCH_MODULE(Activation);
+
+// Width-preserving hidden layer with a residual skip connection:
+//   y = x + Act(LayerNorm?(Linear(x)))
+class ResidualBlockImpl : public torch::nn::Module {
+public:
+    ResidualBlockImpl(
+        int64_t width,
+        bool add_layer_norm,
+        ModelActivationType activation_type)
+    {
+        linear = register_module("linear", torch::nn::Linear(width, width));
+        if (add_layer_norm) {
+            layer_norm = register_module(
+                "layer_norm",
+                torch::nn::LayerNorm(torch::nn::LayerNormOptions({width})));
+        }
+        activation = register_module("activation", Activation(activation_type));
+    }
+
+    torch::Tensor forward(torch::Tensor input) {
+        torch::Tensor out = linear->forward(input);
+        if (layer_norm) {
+            out = layer_norm->forward(out);
+        }
+        out = activation->forward(out);
+        return input + out;
+    }
+
+    torch::nn::Linear linear{nullptr};
+    torch::nn::LayerNorm layer_norm{nullptr};
+    Activation activation{nullptr};
+};
+TORCH_MODULE(ResidualBlock);
 
 std::unique_ptr<torch::optim::Optimizer> make_optimizer(
     ModelOptimType type,
@@ -138,16 +204,28 @@ Model::Model(std::string name, ModelConfig config, torch::Device device)
     hidden_linears.reserve(config_.layer_sizes.size());
     torch::nn::Linear output_linear{nullptr};
 
-    for (const int64_t width : config_.layer_sizes) {
-        auto linear = torch::nn::Linear(last_size, width);
-        hidden_linears.push_back(linear);
-        seq_->push_back(linear);
-        if (config_.add_layer_norm) {
-            seq_->push_back(
-                torch::nn::LayerNorm(torch::nn::LayerNormOptions({width})));
+    for (size_t layer_idx = 0; layer_idx < config_.layer_sizes.size(); ++layer_idx) {
+        const int64_t width = config_.layer_sizes[layer_idx];
+        const bool use_skip =
+            config_.residual && layer_idx > 0 && last_size == width;
+        if (use_skip) {
+            auto block = ResidualBlock(
+                width,
+                config_.add_layer_norm,
+                config_.activation_type);
+            hidden_linears.push_back(block->linear);
+            seq_->push_back(block);
+        } else {
+            auto linear = torch::nn::Linear(last_size, width);
+            hidden_linears.push_back(linear);
+            seq_->push_back(linear);
+            if (config_.add_layer_norm) {
+                seq_->push_back(
+                    torch::nn::LayerNorm(torch::nn::LayerNormOptions({width})));
+            }
+            add_activation_module(seq_, config_.activation_type);
         }
         last_size = width;
-        add_activation_module(seq_, config_.activation_type);
     }
 
     if (config_.add_output_layer) {
@@ -349,7 +427,8 @@ void ModelSet::set_learning_rates(
         critic->set_optim_lr(critic_lr);
     }
     if (auto* shared = get("shared_head")) {
-        shared->set_optim_lr(shared_head_lr >= 0.0 ? shared_head_lr : policy_lr);
+        shared->set_optim_lr(
+            shared_head_lr >= 0.0 ? shared_head_lr : std::min(policy_lr, critic_lr));
     }
 }
 

@@ -6,12 +6,74 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace gigalearn_cuda {
+
+LRScheduleType parse_lr_schedule(const std::string& name) {
+    std::string lower;
+    lower.reserve(name.size());
+    for (const char ch : name) {
+        lower.push_back(
+            static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (lower == "constant") {
+        return LRScheduleType::Constant;
+    }
+    if (lower == "linear") {
+        return LRScheduleType::Linear;
+    }
+    if (lower == "cosine") {
+        return LRScheduleType::Cosine;
+    }
+    throw std::invalid_argument(
+        "Unknown LR schedule '" + name + "' (expected constant, linear, or cosine)");
+}
+
+const char* lr_schedule_name(LRScheduleType type) noexcept {
+    switch (type) {
+    case LRScheduleType::Constant:
+        return "constant";
+    case LRScheduleType::Linear:
+        return "linear";
+    case LRScheduleType::Cosine:
+        return "cosine";
+    }
+    return "unknown";
+}
+
+double lr_schedule_factor(
+    LRScheduleType schedule,
+    double base_lr,
+    double final_lr,
+    double progress)
+{
+    if (!std::isfinite(base_lr) || base_lr <= 0.0) {
+        return 1.0;
+    }
+    const double resolved_final =
+        (std::isfinite(final_lr) && final_lr >= 0.0) ? final_lr : base_lr;
+    const double final_ratio = resolved_final / base_lr;
+    const double p = std::isfinite(progress)
+        ? std::clamp(progress, 0.0, 1.0)
+        : 0.0;
+    constexpr double kPi = 3.14159265358979323846;
+
+    switch (schedule) {
+    case LRScheduleType::Constant:
+        return 1.0;
+    case LRScheduleType::Linear:
+        return 1.0 + (final_ratio - 1.0) * p;
+    case LRScheduleType::Cosine:
+        return final_ratio + (1.0 - final_ratio) * 0.5 * (1.0 + std::cos(kPi * p));
+    }
+    throw std::invalid_argument("Unknown LRScheduleType");
+}
+
 namespace {
 
 void validate_ppo_config(
@@ -39,6 +101,20 @@ void validate_ppo_config(
     }
     if (!std::isfinite(cfg.critic_lr) || cfg.critic_lr < 0.0) {
         throw std::invalid_argument("PPOLearner: critic_lr must be finite and >= 0");
+    }
+    if (!std::isfinite(cfg.shared_head_lr)) {
+        throw std::invalid_argument("PPOLearner: shared_head_lr must be finite (or negative sentinel)");
+    }
+    if (!std::isfinite(cfg.lr_final)) {
+        throw std::invalid_argument("PPOLearner: lr_final must be finite (or negative sentinel)");
+    }
+    switch (cfg.lr_schedule) {
+    case LRScheduleType::Constant:
+    case LRScheduleType::Linear:
+    case LRScheduleType::Cosine:
+        break;
+    default:
+        throw std::invalid_argument("PPOLearner: unknown lr_schedule");
     }
     if (!std::isfinite(cfg.gamma) || cfg.gamma < 0.0f || cfg.gamma > 1.0f) {
         throw std::invalid_argument("PPOLearner: gamma must be in [0, 1]");
@@ -119,7 +195,7 @@ PPOLearner::PPOLearner(
         config_.critic,
         device_,
         models_);
-    set_learning_rates(config_.policy_lr, config_.critic_lr);
+    set_learning_rates(config_.policy_lr, config_.critic_lr, config_.shared_head_lr);
 }
 
 void PPOLearner::make_models(
@@ -302,6 +378,18 @@ PPOMetrics PPOLearner::learn(
     const bool train_policy = config_.policy_lr > 0.0;
     const bool train_critic = config_.critic_lr > 0.0;
 
+    auto step_optimizers = [&]() {
+        if (policy_frozen_) {
+            // Warmup/BC->RL transition: freeze policy (and shared head) optimizer steps
+            // while the critic keeps training normally.
+            if (critic_model != nullptr) {
+                critic_model->step_optim();
+            }
+        } else {
+            models_.step_optims();
+        }
+    };
+
     int64_t mb_count = 0;
     int64_t overflow_skips = 0;
     int64_t nan_count = 0;
@@ -386,7 +474,7 @@ PPOMetrics PPOLearner::learn(
                             models_.zero_grads(/*set_to_none=*/true);
                             ++nan_count;
                         } else {
-                            models_.step_optims();
+                            step_optimizers();
                         }
                     } else {
                         models_.zero_grads(/*set_to_none=*/true);
@@ -404,7 +492,7 @@ PPOMetrics PPOLearner::learn(
                         models_.zero_grads(/*set_to_none=*/true);
                         ++nan_count;
                     } else {
-                        models_.step_optims();
+                        step_optimizers();
                     }
                 }
             }
@@ -471,22 +559,37 @@ void PPOLearner::load_from(const std::filesystem::path& folder) {
         cuda_guard.emplace(device_.index());
     }
     models_.load(folder, /*allow_missing=*/false, /*load_optims=*/true);
-    set_learning_rates(config_.policy_lr, config_.critic_lr);
+    set_learning_rates(config_.policy_lr, config_.critic_lr, config_.shared_head_lr);
 }
 
-void PPOLearner::set_learning_rates(double policy_lr, double critic_lr) {
+void PPOLearner::set_learning_rates(
+    double policy_lr,
+    double critic_lr,
+    double shared_head_lr)
+{
+    if (!std::isfinite(policy_lr) || policy_lr < 0.0) {
+        throw std::invalid_argument("PPOLearner: policy_lr must be finite and >= 0");
+    }
+    if (!std::isfinite(critic_lr) || critic_lr < 0.0) {
+        throw std::invalid_argument("PPOLearner: critic_lr must be finite and >= 0");
+    }
+    if (!std::isfinite(shared_head_lr)) {
+        throw std::invalid_argument("PPOLearner: shared_head_lr must be finite");
+    }
     config_.policy_lr = policy_lr;
     config_.critic_lr = critic_lr;
-    models_.set_learning_rates(
-        policy_lr,
-        critic_lr,
-        std::min(policy_lr, critic_lr));
+    config_.shared_head_lr = shared_head_lr;
+    models_.set_learning_rates(policy_lr, critic_lr, shared_head_lr);
 }
 
 void PPOLearner::apply_dynamic_config(const DynamicPPOConfig& ppo_cfg) {
     PPOLearnerConfig candidate = config_;
-    candidate.policy_lr = ppo_cfg.lr;
-    candidate.critic_lr = ppo_cfg.lr;
+    candidate.policy_lr =
+        ppo_cfg.policy_lr >= 0.0 ? ppo_cfg.policy_lr : ppo_cfg.lr;
+    candidate.critic_lr =
+        ppo_cfg.critic_lr >= 0.0 ? ppo_cfg.critic_lr : ppo_cfg.lr;
+    candidate.shared_head_lr =
+        ppo_cfg.shared_head_lr >= 0.0 ? ppo_cfg.shared_head_lr : ppo_cfg.lr;
     candidate.ent_coef = ppo_cfg.ent_coef;
     candidate.gamma = ppo_cfg.gamma;
     candidate.gae_lambda = ppo_cfg.gae_lambda;
@@ -498,7 +601,7 @@ void PPOLearner::apply_dynamic_config(const DynamicPPOConfig& ppo_cfg) {
     validate_ppo_config(obs_dim_, num_actions_, candidate);
 
     config_ = std::move(candidate);
-    set_learning_rates(config_.policy_lr, config_.critic_lr);
+    set_learning_rates(config_.policy_lr, config_.critic_lr, config_.shared_head_lr);
 }
 
 } // namespace gigalearn_cuda

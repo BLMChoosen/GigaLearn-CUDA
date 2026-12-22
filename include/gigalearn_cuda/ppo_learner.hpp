@@ -9,11 +9,28 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 
 namespace gigalearn_cuda {
 
 class DistributedContext;
 struct DynamicPPOConfig;
+
+enum class LRScheduleType {
+    Constant,
+    Linear,
+    Cosine
+};
+
+[[nodiscard]] LRScheduleType parse_lr_schedule(const std::string& name);
+[[nodiscard]] const char* lr_schedule_name(LRScheduleType type) noexcept;
+// Returns the multiplicative LR factor for the given schedule at progress in [0, 1].
+// final_lr < 0 means "same as base_lr". If base_lr <= 0 returns 1.0.
+[[nodiscard]] double lr_schedule_factor(
+    LRScheduleType schedule,
+    double base_lr,
+    double final_lr,
+    double progress);
 
 struct PPOLearnerConfig {
     int64_t rollout_steps = 32;
@@ -21,6 +38,11 @@ struct PPOLearnerConfig {
     int epochs = 4;
     double policy_lr = 3e-4;
     double critic_lr = 3e-4;
+    // < 0 => fallback to min(policy_lr, critic_lr) via ModelSet.
+    double shared_head_lr = -1.0;
+    LRScheduleType lr_schedule = LRScheduleType::Constant;
+    // < 0 => same as base lr.
+    double lr_final = -1.0;
     float gamma = 0.99f;
     float gae_lambda = 0.95f;
     float clip_coef = 0.2f;
@@ -113,7 +135,12 @@ public:
 
     void save_to(const std::filesystem::path& folder) const;
     void load_from(const std::filesystem::path& folder);
-    void set_learning_rates(double policy_lr, double critic_lr);
+    void set_learning_rates(
+        double policy_lr,
+        double critic_lr,
+        double shared_head_lr = -1.0);
+    void set_policy_frozen(bool frozen) noexcept { policy_frozen_ = frozen; }
+    [[nodiscard]] bool policy_frozen() const noexcept { return policy_frozen_; }
     void apply_dynamic_config(const DynamicPPOConfig& ppo_cfg);
 
     [[nodiscard]] int64_t obs_dim() const noexcept { return obs_dim_; }
@@ -131,6 +158,7 @@ private:
     torch::Device device_;
     ModelSet models_;
     std::optional<CudaGradScaler> grad_scaler_;
+    bool policy_frozen_ = false;
 };
 
 } // namespace gigalearn_cuda
