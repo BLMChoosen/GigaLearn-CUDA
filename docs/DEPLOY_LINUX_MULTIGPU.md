@@ -1,26 +1,26 @@
-# Deploying GigaLearn-CUDA on Linux (RTX 4000 Ada / L40S, 1..N GPUs)
+# Deploying GigaLearn-CUDA on Linux (1..N NVIDIA GPUs)
 
-Copy/paste guide for Ubuntu 22.04/24.04 with **NVIDIA RTX 4000 Ada** (`sm_89`, 16 GB VRAM,
-~`$0.52/h` at 1x Small) or **NVIDIA L40S** (`sm_89`, 48 GB VRAM, ~`$1.70-1.80/h` — higher CUDA-core
-throughput per dollar than 2x RTX 4000 Ada for this workload). The same steps work for N GPUs:
-use `--world-size N` and `-DGIGALEARN_ENABLE_NCCL=ON`.
+Copy/paste guide for deploying GigaLearn-CUDA on Linux x64 with one or more NVIDIA GPUs.
+The build uses CUDA Toolkit `13.4` and standalone LibTorch `2.16.0+cu134`; the default Linux
+preset targets `sm_89` and can be overridden for any supported compute capability
+with `-DCMAKE_CUDA_ARCHITECTURES=<arch>` (for example `89`, `120`). The same steps work for
+one GPU (`--world-size 1`) or N GPUs (`--world-size N` with NCCL).
 
-> **Verification status:** the Linux sources, POSIX `RocketSimVis` sockets, Linux CMake presets, and
-> the NCCL path are compile-verified in hosted Ubuntu 24.04 CI (`nvidia/cuda:13.4.1-devel-ubuntu24.04`
-> + LibTorch `2.16.0+cu134` + `-DGIGALEARN_ENABLE_NCCL=ON`). GPU execution (`ctest` / training) still
-> needs to run once on the rented server before launching a long run — always run step 5 first.
+> **Verification status:** the Linux sources, POSIX `RocketSimVis` sockets, Linux CMake presets,
+> and the NCCL path are compile-verified in hosted Ubuntu 24.04 CI (`nvidia/cuda:13.4.1-devel-ubuntu24.04`
+> + LibTorch `2.16.0+cu134` + `-DGIGALEARN_ENABLE_NCCL=ON`). GPU execution (`ctest` / training) depends
+> on the target machine's driver and GPU — always run step 5 first.
 
-## 0. Recommended instance for the $ budget
+## 0. Sizing and GPUs
 
-| Instance | VRAM | Approx. price | Notes |
-| :--- | :---: | :---: | :--- |
-| **1x RTX 4000 Ada Small** | 16 GB | ~`$0.52/h` | Best cost per GPU-hour (~192 h on `$100`), no NCCL overhead, `--world-size 1`. |
-| **1x L40S** | 48 GB | ~`$1.70-1.80/h` | Single GPU with ~3x the CUDA cores of one RTX 4000 Ada; ~110 h on `$200`. |
-| 2x+ RTX 4000 Ada | 2x 16 GB | ~`$1.05/h` | Same GPU-hours per dollar, half the wall time; needs `-DGIGALEARN_ENABLE_NCCL=ON` and 2 ranks. |
-
-A single GPU (`--world-size 1`) is the simplest and highest-value deployment. The trainer uses
-`~50-100 MiB` of VRAM at the default network size (larger with `--hidden-dim 512/1024`, self-play
-snapshots, and replay buffers), so 16 GB is ample.
+- A single GPU (`--world-size 1`) needs no NCCL and has the lowest communication overhead.
+  The trainer allocates ~`50-100 MiB` of VRAM for the default `256x256` MLP; larger networks
+  (`--hidden-dim 512/1024`), self-play snapshots, and replay buffers increase VRAM use.
+- Multi-GPU (`--world-size N`) runs one process per GPU; each rank runs its own rollout and
+  environment, and gradients/weights are synchronized through NCCL. Use
+  `tools/setup_linux_server.sh` (step 4) to auto-detect the GPU count and enable NCCL when `N > 1`.
+- No GPU model is assumed. Match `CMAKE_CUDA_ARCHITECTURES` to the target GPU (the Linux presets
+  default to `89`; pass e.g. `-DCMAKE_CUDA_ARCHITECTURES=120` for Blackwell or `80` for Ampere).
 
 ## 1. System dependencies and CUDA 13.4
 
@@ -28,10 +28,10 @@ snapshots, and replay buffers), so 16 GB is ample.
 sudo apt-get update
 sudo apt-get install -y build-essential git cmake ninja-build python3 python3-pip python3-venv \
                     unzip wget pkg-config curl ca-certificates
-nvidia-smi                      # check the driver reports CUDA 13.x capable (615+ recommended)
+nvidia-smi                      # verify a CUDA 13.x-capable driver is installed
 # CUDA Toolkit 13.4 (skip if `nvcc --version` already reports 13.4):
+# Replace ubuntu2404 with the matching repo folder for your distribution (e.g. ubuntu2204).
 wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-# (Ubuntu 22.04: use .../ubuntu2204/x86_64/ in both the URL and the next apt update after installing)
 sudo dpkg -i cuda-keyring_1.1-1_all.deb
 sudo apt-get update
 sudo apt-get install -y cuda-toolkit-13-4
@@ -42,11 +42,11 @@ nvcc --version                  # expect release 13.4
 sudo apt-get install -y libnccl2 libnccl-dev
 ```
 
-> If the server image ships an older driver, install/upgrade the NVIDIA driver or use the matching
-> `cuda-compat-13-4` package from the CUDA repo; remember that `nvidia-smi` must show a CUDA version
-> new enough for the CUDA 13.4 runtime before training.
+> If the machine image ships an older driver, install/upgrade the NVIDIA driver or use the
+> matching `cuda-compat-13-4` package from the CUDA repository. `nvidia-smi` must report a CUDA
+> version new enough for the CUDA 13.4 runtime before training.
 
-## 2. LibTorch (Linux, CUDA 13.4, matching Windows)
+## 2. LibTorch (Linux, CUDA 13.4)
 
 Use the official standalone CUDA 13.4 build (`2.16.0+cu134`, ~2.0 GB), matching the Windows
 baseline so checkpoints are interchangeable:
@@ -62,13 +62,13 @@ export LIBTORCH=$HOME/libtorch-cu134
 export LD_LIBRARY_PATH="$LIBTORCH/lib:${LD_LIBRARY_PATH:-}"
 ```
 
-Do **not** link a different PyTorch/CUDA major against CUDA 13.4 (e.g. `cu128` from `RLGym-CUDA\.venv`).
+Do **not** link a different PyTorch/CUDA major against CUDA 13.4 (e.g. `cu128` from a Python venv).
 
 ## 3. Sources (sibling layout is required)
 
 `GigaLearn-CUDA` builds `RocketSim-CUDA` from `../RocketSim` (sibling directory, read-only).
-Clone `https://github.com/BLMChoosen/RocketSim-CUDA.git` (v0.1.10+ with the goal-mouth fix) next to
-this repository:
+Clone `https://github.com/BLMChoosen/RocketSim-CUDA.git` (v0.1.10+ with the goal-mouth fix) next
+to this repository:
 
 ```bash
 mkdir -p ~/work && cd ~/work
@@ -77,7 +77,7 @@ git clone https://github.com/BLMChoosen/GigaLearn-CUDA.git GigaLearn-CUDA
 cd GigaLearn-CUDA
 ```
 
-From your Windows workstation you can instead sync with `rsync -avz --exclude build --exclude .git
+From another workstation you can sync with `rsync -avz --exclude build --exclude .git
 GigaLearn-CUDA/ user@server:~/work/GigaLearn-CUDA/` (and clone `RocketSim-CUDA` on the server once).
 
 ## 4. One-command setup (recommended)
@@ -93,7 +93,9 @@ chmod +x tools/setup_linux_server.sh
 ```
 
 Useful flags: `--skip-apt`, `--skip-cuda`, `--skip-libtorch`, `--skip-rrrocket`, `--skip-build`,
-`--nccl` / `--no-nccl`. The script is idempotent; re-running skips existing installs.
+`--nccl` / `--no-nccl`. The script is idempotent; re-running skips existing installs. Override the
+target architecture with `CMAKE_CUDA_ARCHITECTURES` if the presets' default `sm_89` does not match
+the GPU.
 
 ## 5. Configure, build, and test manually
 
@@ -107,7 +109,7 @@ cmake --preset linux-x64-ninja-release
 cmake --build --preset linux-x64-ninja-release -j"$(nproc)"
 ctest --preset linux-x64-ninja-release --output-on-failure
 
-# Trainer with LibTorch + NCCL (arch=89 covers RTX 4000 Ada and L40S):
+# Trainer with LibTorch + NCCL (override CUDA arch if the default sm_89 does not match your GPU):
 cmake --preset linux-x64-ninja-release-torch \
       -DCMAKE_PREFIX_PATH="$LIBTORCH" -DGIGALEARN_ENABLE_NCCL=ON
 cmake --build --preset linux-x64-ninja-release-torch -j"$(nproc)"
@@ -121,16 +123,15 @@ For a single GPU you can use `-DGIGALEARN_ENABLE_NCCL=OFF` (the default preset) 
 
 ## 6. Replay conversion (`.replay` -> GLR1 `.bin`)
 
-`tools/prepare_replays.py` converts raw Riot/Rocket League `.replay` files (via `rrrocket` when
-available on `PATH` or `RRROCKET=/path/to/rrrocket`, or via `carball`), `.npy`, and `.npz` into the
-flat `GLR1` binary consumed by `ReplayStateSetter`.
+`tools/prepare_replays.py` converts raw Rocket League `.replay` files (via `rrrocket` when available
+on `PATH` or `RRROCKET=/path/to/rrrocket`, or via `carball`), `.npy`, and `.npz` into the flat `GLR1`
+binary consumed by `ReplayStateSetter`.
 
 ```bash
 # Smoke-test dataset (deterministic synthetic states, 1v1):
 python tools/prepare_replays.py --generate-synthetic 50000 --mode 1v1 --output data/synth_1v1.bin
 
-# Real SSL/GC replays (e.g. rolvarild/high-level-rocket-league-replay-dataset on Kaggle):
-# download only a small slice (the full archive is ~155 GB) and convert it:
+# Raw .replay files (e.g. a public high-level replay corpus downloaded separately):
 export RRROCKET="$HOME/.venvs/gigalearn/bin/rrrocket"
 python tools/prepare_replays.py --input "data/replays/*.replay" --mode 1v1 --output data/ssl_1v1.bin
 python tools/prepare_replays.py --inspect data/ssl_1v1.bin
@@ -142,7 +143,7 @@ Real conversion validates the car team ordering, quaternion `(w, x, y, z)` layou
 
 ## 7. Launch training
 
-### Single GPU (RTX 4000 Ada or L40S)
+### Single GPU
 
 ```bash
 mkdir -p runs/ssl && cp docs/example_config.json runs/ssl/config.json
@@ -157,7 +158,7 @@ $BIN --mode 1v1 --num-envs 2048 --rollout-steps 64 --minibatch-size 32768 --epoc
   --render-env 0 > runs/ssl/train.log 2>&1 &
 ```
 
-### 2+ GPUs (one process per GPU, NCCL enabled)
+### Multiple GPUs (one process per GPU, NCCL enabled)
 
 The launch uses one shared `COMMON` string plus per-rank `--save`/`--metrics-file` only on rank 0.
 The NCCL unique-id file is created by rank 0 in `--nccl-id-file`; delete stale files before relaunch.
@@ -180,13 +181,13 @@ wait
 
 Notes:
 
-- Rank 0 writes checkpoints, `metrics.jsonl`, and is the only rank allowed to use `--render-env`.
+- Rank 0 writes checkpoints and `metrics.jsonl`, and is the only rank allowed to use `--render-env`.
 - Each rank seeds with `seed + rank * 1000`; weights are broadcast from rank 0 at start and
   gradients are averaged with `ncclAllReduce` on each rank's own CUDA stream.
 - Without NCCL (`-DGIGALEARN_ENABLE_NCCL=OFF`) `--world-size 1` runs as a clean single-GPU job.
 - `--rank/--local-rank/--world-size` flags override the `RANK/LOCAL_RANK/WORLD_SIZE` env vars.
-- For long runs use `nohup`/`tmux`/`screen` and remember to download `runs/ssl/ckpt`, `versions/`,
-  `metrics.jsonl`, and logs before terminating the rented instance.
+- For long runs use `nohup`/`tmux`/`screen` and copy `runs/ssl/ckpt`, `versions/`, `metrics.jsonl`,
+  and logs off the machine before shutting it down.
 
 ## 8. LLM supervisor (run alongside the trainer)
 
@@ -206,13 +207,13 @@ python tools/supervisor.py --mode rule --metrics runs/ssl/metrics.jsonl --config
 
 # LLM via any OpenAI-compatible endpoint:
 export OPENAI_API_KEY=...
-python tools/supervisor.py --mode llm --api-base https://api.openai.com/v1 --model gpt-4.1 \
+python tools/supervisor.py --mode llm --api-base https://api.openai.com/v1 --model <model> \
     --metrics runs/ssl/metrics.jsonl --config runs/ssl/config.json \
     --log runs/ssl/decision_log.md --save-dir runs/ssl/ckpt --cooldown-updates 20
 
 # LLM via OpenCode CLI (no API key needed if the CLI is already authenticated):
 python tools/supervisor.py --mode llm \
-    --opencode-cmd "opencode run --model deepseek-v4.1-flash" \
+    --opencode-cmd "opencode run --model <model>" \
     --metrics runs/ssl/metrics.jsonl --config runs/ssl/config.json \
     --log runs/ssl/decision_log.md --save-dir runs/ssl/ckpt
 ```
@@ -233,6 +234,6 @@ grep -E '\[HotReload\]|\[Rollback\]' runs/ssl/rank0.log
 - Ranks hang at start: delete a stale `runs/ssl/nccl.id` and relaunch both ranks together.
 - `libtorch_cuda.so` not found at run time: re-export `LD_LIBRARY_PATH=$LIBTORCH/lib`.
 - `CUDAToolkit` not found: ensure `/usr/local/cuda-13.4/bin` is on `PATH` and `CUDA_HOME` is set.
-- Out of VRAM (16 GB on RTX 4000 Ada): lower `--num-envs` or `--minibatch-size`.
+- Out of VRAM: lower `--num-envs` or `--minibatch-size`.
 - Confirm the first run learns normally: read `metrics.jsonl` for `nan_count == 0`, non-zero
   `goals_per_min`/`touches_per_min`, `elo` updates after snapshots are saved, and stable `vram_mb`.

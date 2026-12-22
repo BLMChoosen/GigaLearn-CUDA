@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # GigaLearn-CUDA Linux GPU server bootstrap.
 #
-# Supports Ubuntu 22.04/24.04 with 1..N NVIDIA GPUs (RTX 4000 Ada, L40S, any sm_89 Ada GPU;
-# override CMAKE_CUDA_ARCHITECTURES if needed). Installs system packages, CUDA Toolkit 13.4
+# Supports Ubuntu 22.04/24.04 with 1..N NVIDIA GPUs (presets default to sm_89; override
+# CMAKE_CUDA_ARCHITECTURES for other GPU architectures if needed).
+# Installs system packages, CUDA Toolkit 13.4
 # (unless nvcc is already present), a Python venv with nanobind/numpy/pytest/rrrocket,
 # LibTorch 2.16.0+cu134, the sibling ../RocketSim checkout, then configures, builds, and
 # runs CTest + Python tests. Safe to re-run.

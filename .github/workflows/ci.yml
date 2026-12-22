@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_gpu_suite:
-        description: "Run the self-hosted Windows GPU full-suite job (requires RTX sm_120 GPU, sibling RocketSim, and C:\\libtorch-cu134)"
+        description: "Run the self-hosted Windows GPU full-suite job (requires NVIDIA CUDA GPU, sibling RocketSim, and C:\\libtorch-cu134)"
         required: false
         type: boolean
         default: false
@@ -79,7 +79,7 @@ jobs:
   # variable ENABLE_SELF_HOSTED_GPU_CI == 'true'.
   #
   # Runner Prerequisites:
-  #   - NVIDIA GPU with sm_120 (RTX 5060) + compatible NVIDIA driver
+  #   - NVIDIA GPU with compatible compute capability + compatible NVIDIA driver
   #   - CUDA Toolkit 13.4 + VS Build Tools 18.9.2 (cl.exe 19.51) + CMake 4.4.3 + Ninja 1.13.2
   #   - Sibling RocketSim-CUDA checkout at ..\RocketSim (with Python >= 3.9 + nanobind)
   #     -> Required for GpuEnvSet, gigalearn_cuda_parity, gigalearn_cuda_vis_test,
@@ -124,7 +124,7 @@ jobs:
   # Job 3: Hosted Linux full compile validation (no GPU required)
   #
   # Validates the Linux sources: POSIX RocketSimVis sockets, linux-x64-ninja-release-torch
-  # preset (sm_89 for RTX 4000 Ada / L40S), sibling RocketSim integration, LibTorch
+  # preset (default sm_89; override CMAKE_CUDA_ARCHITECTURES for other GPUs), sibling RocketSim integration, LibTorch
   # 2.16.0+cu134, and the NCCL multi-GPU path. Only compilation is checked here; GPU
   # execution (ctest / training) runs on the self-hosted GPU runner or on the Linux server.
   # ---------------------------------------------------------------------------

@@ -187,13 +187,12 @@ Mutator weights (`kickoff 0.2`, `random 0.1`, `shot_striker 0.15`, `save_defense
 `air_dribble 0.1`, `double_tap 0.05`, `wall_play 0.05`, `replay 0.1`) and extra reward weights
 (`air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `demo`) were driven entirely from
 `config.json`. Numbers use a tiny synthetic replay file and are a plumbing/stability check, not a
-convergence benchmark. Multi-GPU/NCCL throughput on 2x RTX 4000 Ada has **not** been measured yet.
+convergence benchmark. Multi-GPU/NCCL throughput has **not** been measured yet.
 
 ### Phase 4 (`v1.1.0`) Real-Replay + Live Supervisor Local Validation (RTX 5060, `2026-12-22`)
 
-**Real Kaggle replay slice -> GLR1:** 8 real 1v1 replays (229-250 KB each) were extracted from the
-`rolvarild/high-level-rocket-league-replay-dataset` Kaggle archive (~154.7 GB bundle; only a small
-slice was downloaded via the public dataset API) and converted through the new `rrrocket` path in
+**Real replay slice -> GLR1:** 8 real 1v1 replays (229-250 KB each) from a public high-level
+Rocket League replay dataset were converted through the new `rrrocket` path in
 `tools/prepare_replays.py`:
 
 ```powershell
