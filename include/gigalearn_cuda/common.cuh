@@ -131,6 +131,66 @@ private:
     cudaStream_t stream_ = nullptr;
 };
 
+class CudaGraphHandle {
+public:
+    CudaGraphHandle() noexcept = default;
+
+    ~CudaGraphHandle() noexcept {
+        reset();
+    }
+
+    CudaGraphHandle(const CudaGraphHandle&) = delete;
+    CudaGraphHandle& operator=(const CudaGraphHandle&) = delete;
+
+    CudaGraphHandle(CudaGraphHandle&& other) noexcept
+        : graph_(std::exchange(other.graph_, nullptr))
+        , exec_(std::exchange(other.exec_, nullptr)) {}
+
+    CudaGraphHandle& operator=(CudaGraphHandle&& other) noexcept {
+        if (this != &other) {
+            reset();
+            graph_ = std::exchange(other.graph_, nullptr);
+            exec_ = std::exchange(other.exec_, nullptr);
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (exec_ != nullptr) {
+            cudaGraphExecDestroy(exec_);
+            exec_ = nullptr;
+        }
+        if (graph_ != nullptr) {
+            cudaGraphDestroy(graph_);
+            graph_ = nullptr;
+        }
+    }
+
+    void instantiate(cudaGraph_t graph) {
+        reset();
+        graph_ = graph;
+        if (graph_ != nullptr) {
+            GIGALEARN_CUDA_CHECK(cudaGraphInstantiate(&exec_, graph_, 0));
+        }
+    }
+
+    void launch(cudaStream_t stream) const {
+        if (exec_ == nullptr) {
+            throw std::logic_error("CudaGraphHandle::launch called on uninitialized graph");
+        }
+        GIGALEARN_CUDA_CHECK(cudaGraphLaunch(exec_, stream));
+    }
+
+    [[nodiscard]] cudaGraph_t graph() const noexcept { return graph_; }
+    [[nodiscard]] cudaGraphExec_t exec() const noexcept { return exec_; }
+    [[nodiscard]] bool valid() const noexcept { return exec_ != nullptr; }
+    [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+
+private:
+    cudaGraph_t graph_ = nullptr;
+    cudaGraphExec_t exec_ = nullptr;
+};
+
 template <typename T>
 class DeviceBuffer {
 public:

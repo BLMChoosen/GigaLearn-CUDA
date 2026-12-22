@@ -62,13 +62,23 @@ GpuEnvSet::GpuEnvSet(const GpuEnvSetConfig& config)
     reset();
 }
 
-GpuEnvSet::~GpuEnvSet() noexcept = default;
+GpuEnvSet::~GpuEnvSet() noexcept {
+    if (step_graph_.valid() && stream_.valid()) {
+        cudaStreamSynchronize(stream_.get());
+    }
+    invalidate_cuda_graph();
+}
 
 GpuEnvSet::GpuEnvSet(GpuEnvSet&&) noexcept = default;
 
 GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
     if (this != &other) {
-        // ADR-003: destroy GPU buffers and SimContext before releasing the old stream_.
+        // ADR-003: synchronize and destroy graph, GPU buffers, and SimContext before releasing the old stream_.
+        if (step_graph_.valid() && stream_.valid()) {
+            cudaStreamSynchronize(stream_.get());
+        }
+        invalidate_cuda_graph();
+
         event_buffers_ = DeviceEventBuffers{};
         rng_states_.free();
         reset_mask_.free();
@@ -96,6 +106,13 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
         reset_mask_ = std::move(other.reset_mask_);
         rng_states_ = std::move(other.rng_states_);
         event_buffers_ = std::move(other.event_buffers_);
+
+        step_graph_ = std::move(other.step_graph_);
+        captured_actions_ptr_ = std::exchange(other.captured_actions_ptr_, nullptr);
+        captured_tick_skip_ = std::exchange(other.captured_tick_skip_, 0U);
+        captured_state_setter_ = other.captured_state_setter_;
+        captured_obs_mode_ = other.captured_obs_mode_;
+        captured_shuffle_padded_ = other.captured_shuffle_padded_;
 
         other.total_cars_ = 0;
         other.obs_dim_ = 0;
@@ -154,6 +171,10 @@ void GpuEnvSet::reset() {
 }
 
 void GpuEnvSet::step(const int32_t* d_actions, uint32_t tick_skip) {
+    step_core(d_actions, tick_skip, /*build_post_obs=*/true);
+}
+
+void GpuEnvSet::step_core(const int32_t* d_actions, uint32_t tick_skip, bool build_post_obs) {
     if (d_actions == nullptr) {
         throw std::invalid_argument("GpuEnvSet::step received null d_actions");
     }
@@ -199,24 +220,26 @@ void GpuEnvSet::step(const int32_t* d_actions, uint32_t tick_skip) {
         rewards_.data(),
         stream);
 
-    launch_build_obs(
-        sim_ctx_->GetBallState(),
-        sim_ctx_->GetCarState(),
-        sim_ctx_->GetArenaState(),
-        parsed_actions_.data(),
-        rng_states_.data(),
-        obs_.data(),
-        config_.num_envs,
-        config_.cars_per_env,
-        obs_dim_,
-        config_.obs_config,
-        stream);
+    if (build_post_obs) {
+        launch_build_obs(
+            sim_ctx_->GetBallState(),
+            sim_ctx_->GetCarState(),
+            sim_ctx_->GetArenaState(),
+            parsed_actions_.data(),
+            rng_states_.data(),
+            obs_.data(),
+            config_.num_envs,
+            config_.cars_per_env,
+            obs_dim_,
+            config_.obs_config,
+            stream);
 
-    launch_build_action_masks(
-        sim_ctx_->GetCarState(),
-        action_masks_.data(),
-        total_cars_,
-        stream);
+        launch_build_action_masks(
+            sim_ctx_->GetCarState(),
+            action_masks_.data(),
+            total_cars_,
+            stream);
+    }
 }
 
 void GpuEnvSet::reset_masked(const uint8_t* d_mask) {
@@ -275,6 +298,64 @@ void GpuEnvSet::reset_masked(const uint8_t* d_mask) {
 void GpuEnvSet::step_and_reset(const int32_t* d_actions, uint32_t tick_skip) {
     step(d_actions, tick_skip);
     reset_masked(nullptr);
+}
+
+void GpuEnvSet::invalidate_cuda_graph() noexcept {
+    step_graph_.reset();
+    captured_actions_ptr_ = nullptr;
+    captured_tick_skip_ = 0;
+    captured_state_setter_ = StateSetterMode::KickoffState;
+    captured_obs_mode_ = ObsMode::DefaultObs;
+    captured_shuffle_padded_ = false;
+}
+
+void GpuEnvSet::step_and_reset_graphed(const int32_t* d_actions, uint32_t tick_skip) {
+    if (d_actions == nullptr) {
+        throw std::invalid_argument("GpuEnvSet::step_and_reset_graphed received null d_actions");
+    }
+
+    const uint32_t effective_tick_skip =
+        (tick_skip == 0U) ? config_.default_tick_skip : tick_skip;
+    const bool build_post_obs =
+        (config_.obs_config.mode == ObsMode::DefaultObsPadded && config_.obs_config.shuffle_padded);
+
+    const bool key_match =
+        step_graph_.valid() &&
+        captured_actions_ptr_ == d_actions &&
+        captured_tick_skip_ == effective_tick_skip &&
+        captured_state_setter_ == config_.state_setter_mode &&
+        captured_obs_mode_ == config_.obs_config.mode &&
+        captured_shuffle_padded_ == config_.obs_config.shuffle_padded;
+
+    const cudaStream_t stream = stream_.get();
+    if (!key_match) {
+        GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(stream));
+        invalidate_cuda_graph();
+
+        cudaGraph_t captured_graph = nullptr;
+        GIGALEARN_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        try {
+            step_core(d_actions, effective_tick_skip, build_post_obs);
+            reset_masked(nullptr);
+        } catch (...) {
+            cudaGraph_t aborted_graph = nullptr;
+            if (cudaStreamEndCapture(stream, &aborted_graph) == cudaSuccess &&
+                aborted_graph != nullptr) {
+                cudaGraphDestroy(aborted_graph);
+            }
+            throw;
+        }
+        GIGALEARN_CUDA_CHECK(cudaStreamEndCapture(stream, &captured_graph));
+        step_graph_.instantiate(captured_graph);
+
+        captured_actions_ptr_ = d_actions;
+        captured_tick_skip_ = effective_tick_skip;
+        captured_state_setter_ = config_.state_setter_mode;
+        captured_obs_mode_ = config_.obs_config.mode;
+        captured_shuffle_padded_ = config_.obs_config.shuffle_padded;
+    }
+
+    step_graph_.launch(stream);
 }
 
 } // namespace gigalearn_cuda

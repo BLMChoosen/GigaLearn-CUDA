@@ -38,8 +38,11 @@ public:
 
     void reset();
     void step(const int32_t* d_actions, uint32_t tick_skip = 0);
+    void step_core(const int32_t* d_actions, uint32_t tick_skip = 0, bool build_post_obs = true);
     void reset_masked(const uint8_t* d_mask = nullptr);
     void step_and_reset(const int32_t* d_actions, uint32_t tick_skip = 0);
+    void step_and_reset_graphed(const int32_t* d_actions, uint32_t tick_skip = 0);
+    void invalidate_cuda_graph() noexcept;
 
     [[nodiscard]] float* obs() noexcept { return obs_.data(); }
     [[nodiscard]] const float* obs() const noexcept { return obs_.data(); }
@@ -125,6 +128,14 @@ private:
     DeviceBuffer<uint8_t> reset_mask_;
     DeviceBuffer<curandStatePhilox4_32_10_t> rng_states_;
     DeviceEventBuffers event_buffers_;
+
+    // ADR-003: Destroyed BEFORE DeviceBuffers, sim_ctx_, and stream_.
+    CudaGraphHandle step_graph_;
+    const int32_t* captured_actions_ptr_ = nullptr;
+    uint32_t captured_tick_skip_ = 0;
+    StateSetterMode captured_state_setter_ = StateSetterMode::KickoffState;
+    ObsMode captured_obs_mode_ = ObsMode::DefaultObs;
+    bool captured_shuffle_padded_ = false;
 };
 
 } // namespace gigalearn_cuda
