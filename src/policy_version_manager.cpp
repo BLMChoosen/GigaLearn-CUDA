@@ -13,6 +13,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -261,6 +262,21 @@ void validate_manager_config(
         throw std::invalid_argument(
             "PolicyVersionConfig::train_against_old_chance must be in [0, 1]");
     }
+    if (!std::isfinite(cfg.pool_fraction)) {
+        throw std::invalid_argument("PolicyVersionConfig::pool_fraction must be finite");
+    }
+    if (cfg.max_pool_entries < 0) {
+        throw std::invalid_argument("PolicyVersionConfig::max_pool_entries must be >= 0");
+    }
+    switch (cfg.pool_sampling) {
+    case PoolSampling::Uniform:
+    case PoolSampling::Elo:
+    case PoolSampling::Latest:
+    case PoolSampling::Weighted:
+        break;
+    default:
+        throw std::invalid_argument("PolicyVersionConfig::pool_sampling has invalid value");
+    }
     if (cfg.train_against_old || cfg.skill.enabled) {
         if (env_cfg.cars_per_env < 2U || (env_cfg.cars_per_env % 2U) != 0U) {
             throw std::invalid_argument(
@@ -315,6 +331,274 @@ struct ModelTrainStateGuard {
         }
     }
 };
+
+// ---------------------------------------------------------------------------
+// Phase 5C: external opponent pool helpers
+// ---------------------------------------------------------------------------
+
+std::string model_activation_name(ModelActivationType type) {
+    switch (type) {
+    case ModelActivationType::ReLU:
+        return "relu";
+    case ModelActivationType::LeakyReLU:
+        return "leaky_relu";
+    case ModelActivationType::Sigmoid:
+        return "sigmoid";
+    case ModelActivationType::Tanh:
+        return "tanh";
+    case ModelActivationType::SiLU:
+        return "silu";
+    case ModelActivationType::GELU:
+        return "gelu";
+    }
+    return "unknown";
+}
+
+std::string format_layer_sizes(const std::vector<int64_t>& sizes) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (i > 0) {
+            oss << ", ";
+        }
+        oss << sizes[i];
+    }
+    oss << "]";
+    return oss.str();
+}
+
+std::string read_text_file_checked(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.good()) {
+        throw std::runtime_error("failed to open " + path.string());
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+std::vector<int64_t> parse_train_state_int_array(
+    const json::JsonValue& value,
+    const char* field)
+{
+    if (!value.is_array()) {
+        throw std::runtime_error(
+            std::string("TRAIN_STATE.json field '") + field + "' must be an array of integers");
+    }
+    std::vector<int64_t> out;
+    const auto& arr = value.as_array();
+    out.reserve(arr.size());
+    for (const auto& item : arr) {
+        if (!item.is_number()) {
+            throw std::runtime_error(
+                std::string("TRAIN_STATE.json field '") + field +
+                "' must contain only integers");
+        }
+        try {
+            out.push_back(item.as_int64());
+        } catch (const std::exception&) {
+            throw std::runtime_error(
+                std::string("TRAIN_STATE.json field '") + field +
+                "' must contain only exact integers");
+        }
+    }
+    return out;
+}
+
+// Validates TRAIN_STATE.json metadata fields when present against the active
+// template topology / obs_dim / num_actions / active_mode.
+void validate_pool_train_state_json(
+    const std::filesystem::path& state_path,
+    const ModelSet& template_models,
+    int64_t obs_dim,
+    int64_t num_actions,
+    const std::string& active_mode)
+{
+    const Model* policy = template_models.get("policy");
+    if (policy == nullptr) {
+        throw std::runtime_error("template ModelSet missing 'policy'");
+    }
+    const Model* shared = template_models.get("shared_head");
+    const bool template_has_shared = (shared != nullptr);
+    const ModelConfig& pcfg = policy->config();
+
+    json::JsonValue root;
+    try {
+        root = json::JsonValue::parse(read_text_file_checked(state_path));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(
+            "TRAIN_STATE.json invalid JSON (" + state_path.string() + "): " + e.what());
+    }
+    if (!root.is_object()) {
+        throw std::runtime_error("TRAIN_STATE.json root must be an object");
+    }
+
+    if (const auto* v = root.find("obs_dim")) {
+        if (!v->is_number()) {
+            throw std::runtime_error("TRAIN_STATE.json 'obs_dim' must be an integer");
+        }
+        int64_t val = 0;
+        try {
+            val = v->as_int64();
+        } catch (const std::exception&) {
+            throw std::runtime_error("TRAIN_STATE.json 'obs_dim' must be an exact integer");
+        }
+        if (val != obs_dim) {
+            throw std::runtime_error(
+                "TRAIN_STATE.json obs_dim mismatch: file=" + std::to_string(val) +
+                ", active=" + std::to_string(obs_dim));
+        }
+    }
+    if (const auto* v = root.find("num_actions")) {
+        if (!v->is_number()) {
+            throw std::runtime_error("TRAIN_STATE.json 'num_actions' must be an integer");
+        }
+        int64_t val = 0;
+        try {
+            val = v->as_int64();
+        } catch (const std::exception&) {
+            throw std::runtime_error("TRAIN_STATE.json 'num_actions' must be an exact integer");
+        }
+        if (val != num_actions) {
+            throw std::runtime_error(
+                "TRAIN_STATE.json num_actions mismatch: file=" + std::to_string(val) +
+                ", active=" + std::to_string(num_actions));
+        }
+    }
+    if (const auto* v = root.find("mode")) {
+        if (!v->is_string()) {
+            throw std::runtime_error("TRAIN_STATE.json 'mode' must be a string");
+        }
+        const std::string& file_mode = v->as_string();
+        if (!file_mode.empty() && !active_mode.empty() && file_mode != active_mode) {
+            throw std::runtime_error(
+                "TRAIN_STATE.json mode mismatch: file='" + file_mode +
+                "', active='" + active_mode + "'");
+        }
+    }
+    if (const auto* v = root.find("policy_layer_sizes")) {
+        const auto sizes = parse_train_state_int_array(*v, "policy_layer_sizes");
+        if (sizes != pcfg.layer_sizes) {
+            throw std::runtime_error(
+                "TRAIN_STATE.json policy_layer_sizes mismatch: file=" +
+                format_layer_sizes(sizes) + ", active=" +
+                format_layer_sizes(pcfg.layer_sizes));
+        }
+    }
+    if (const auto* v = root.find("activation")) {
+        if (!v->is_string()) {
+            throw std::runtime_error("TRAIN_STATE.json 'activation' must be a string");
+        }
+        const std::string expected = model_activation_name(pcfg.activation_type);
+        if (v->as_string() != expected) {
+            throw std::runtime_error(
+                "TRAIN_STATE.json activation mismatch: file='" + v->as_string() +
+                "', active='" + expected + "'");
+        }
+    }
+    if (const auto* v = root.find("add_layer_norm")) {
+        if (!v->is_bool()) {
+            throw std::runtime_error("TRAIN_STATE.json 'add_layer_norm' must be a boolean");
+        }
+        if (v->as_bool() != pcfg.add_layer_norm) {
+            throw std::runtime_error(
+                std::string("TRAIN_STATE.json add_layer_norm mismatch: file=") +
+                (v->as_bool() ? "true" : "false") + ", active=" +
+                (pcfg.add_layer_norm ? "true" : "false"));
+        }
+    }
+    if (const auto* v = root.find("residual")) {
+        if (!v->is_bool()) {
+            throw std::runtime_error("TRAIN_STATE.json 'residual' must be a boolean");
+        }
+        if (v->as_bool() != pcfg.residual) {
+            throw std::runtime_error(
+                std::string("TRAIN_STATE.json residual mismatch: file=") +
+                (v->as_bool() ? "true" : "false") + ", active=" +
+                (pcfg.residual ? "true" : "false"));
+        }
+    }
+    if (const auto* v = root.find("has_shared_head")) {
+        if (!v->is_bool()) {
+            throw std::runtime_error("TRAIN_STATE.json 'has_shared_head' must be a boolean");
+        }
+        if (v->as_bool() != template_has_shared) {
+            throw std::runtime_error(
+                std::string("TRAIN_STATE.json has_shared_head mismatch: file=") +
+                (v->as_bool() ? "true" : "false") + ", active=" +
+                (template_has_shared ? "true" : "false"));
+        }
+    }
+    if (const auto* v = root.find("shared_head_layers")) {
+        const auto sizes = parse_train_state_int_array(*v, "shared_head_layers");
+        const std::vector<int64_t> expected =
+            template_has_shared ? shared->config().layer_sizes : std::vector<int64_t>{};
+        if (sizes != expected) {
+            throw std::runtime_error(
+                "TRAIN_STATE.json shared_head_layers mismatch: file=" +
+                format_layer_sizes(sizes) + ", active=" +
+                format_layer_sizes(expected));
+        }
+    }
+}
+
+void freeze_policy_models(ModelSet& models) {
+    torch::NoGradGuard no_grad;
+    for (auto& param : models.all_parameters()) {
+        param.requires_grad_(false);
+    }
+    models.set_train(false);
+}
+
+void load_pool_entry_from_directory(
+    const std::filesystem::path& entry_dir,
+    const ModelSet& template_models,
+    ModelSet& dst_models,
+    int64_t obs_dim,
+    int64_t num_actions,
+    const std::string& active_mode)
+{
+    std::error_code ec;
+    const std::filesystem::path policy_file = entry_dir / "POLICY.pt";
+    if (!std::filesystem::exists(policy_file, ec) ||
+        !std::filesystem::is_regular_file(policy_file, ec)) {
+        throw std::runtime_error(
+            "missing POLICY.pt in checkpoint directory " + entry_dir.string());
+    }
+
+    const bool template_has_shared = template_models.get("shared_head") != nullptr;
+    const std::filesystem::path shared_file = entry_dir / "SHARED_HEAD.pt";
+    const bool has_shared_file =
+        std::filesystem::exists(shared_file, ec) &&
+        std::filesystem::is_regular_file(shared_file, ec);
+    if (template_has_shared && !has_shared_file) {
+        throw std::runtime_error(
+            "missing SHARED_HEAD.pt in " + entry_dir.string() +
+            " (active topology has shared_head)");
+    }
+    if (!template_has_shared && has_shared_file) {
+        throw std::runtime_error(
+            "unexpected SHARED_HEAD.pt in " + entry_dir.string() +
+            " (active topology has no shared_head)");
+    }
+
+    const std::filesystem::path state_file = entry_dir / "TRAIN_STATE.json";
+    if (std::filesystem::exists(state_file, ec)) {
+        if (!std::filesystem::is_regular_file(state_file, ec)) {
+            throw std::runtime_error(
+                "TRAIN_STATE.json is not a regular file in " + entry_dir.string());
+        }
+        validate_pool_train_state_json(
+            state_file, template_models, obs_dim, num_actions, active_mode);
+    }
+
+    try {
+        dst_models.load(entry_dir, /*allow_missing=*/false, /*load_optims=*/false);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("failed to load policy weights: ") + e.what());
+    }
+    freeze_policy_models(dst_models);
+}
 
 } // namespace
 
@@ -394,6 +678,7 @@ PolicyVersionManager::PolicyVersionManager(
         throw std::invalid_argument("PolicyVersionManager: num_actions must be > 0");
     }
     validate_manager_config(config_, base_env_config_);
+    config_.pool_fraction = std::clamp(config_.pool_fraction, 0.0f, 1.0f);
     base_env_config_.device_id = device_.index();
 
     if (config_.save_versions && config_.versions_dir.empty()) {
@@ -428,6 +713,7 @@ PolicyVersionManager::~PolicyVersionManager() noexcept {
     guard_anc_indices_.reset();
     guard_anchor_models_.reset();
     versions_.clear();
+    pool_.clear();
     skill_actions_i32_.reset();
     skill_norm_obs_.reset();
     skill_new_goals_acc_.reset();
@@ -781,6 +1067,398 @@ std::size_t PolicyVersionManager::load_versions(
     return versions_.size();
 }
 
+std::size_t PolicyVersionManager::load_opponent_pool(
+    const ModelSet& template_models,
+    const std::string& active_mode)
+{
+    if (template_models.get("policy") == nullptr) {
+        throw std::invalid_argument(
+            "PolicyVersionManager::load_opponent_pool: template_models missing 'policy'");
+    }
+
+    if (config_.opponent_pool.empty()) {
+        pool_.clear();
+        last_selected_opponent_id_.clear();
+        last_pool_win_rate_ = -1.0f;
+        return 0;
+    }
+
+    const std::filesystem::path input = config_.opponent_pool;
+    std::error_code ec;
+    if (!std::filesystem::exists(input, ec)) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: opponent pool path does not exist: " +
+            input.string());
+    }
+
+    std::filesystem::path manifest_path;
+    std::filesystem::path manifest_dir;
+    if (std::filesystem::is_directory(input, ec)) {
+        manifest_dir = input;
+        manifest_path = input / "pool.json";
+        if (!std::filesystem::exists(manifest_path, ec) ||
+            !std::filesystem::is_regular_file(manifest_path, ec)) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_opponent_pool: opponent pool directory does not "
+                "contain pool.json: " + input.string());
+        }
+    } else if (std::filesystem::is_regular_file(input, ec)) {
+        manifest_path = input;
+        manifest_dir = input.parent_path();
+        if (manifest_dir.empty()) {
+            manifest_dir = ".";
+        }
+    } else {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: opponent pool path is not a file or "
+            "directory: " + input.string());
+    }
+
+    json::JsonValue root;
+    try {
+        root = json::JsonValue::parse(read_text_file_checked(manifest_path));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: failed to parse pool manifest " +
+            manifest_path.string() + ": " + e.what());
+    }
+    if (!root.is_object()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: pool manifest root must be an object: " +
+            manifest_path.string());
+    }
+
+    const auto* version_v = root.find("version");
+    if (version_v == nullptr || !version_v->is_number()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: pool manifest missing numeric 'version' "
+            "(expected 1): " + manifest_path.string());
+    }
+    int64_t version = 0;
+    try {
+        version = version_v->as_int64();
+    } catch (const std::exception&) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: pool manifest 'version' must be integer "
+            "1: " + manifest_path.string());
+    }
+    if (version != 1) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: unsupported pool manifest version " +
+            std::to_string(version) + " (expected 1): " + manifest_path.string());
+    }
+
+    const auto* mode_v = root.find("mode");
+    if (mode_v == nullptr || !mode_v->is_string()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: pool manifest missing string 'mode': " +
+            manifest_path.string());
+    }
+    const std::string manifest_mode = mode_v->as_string();
+    if (manifest_mode != active_mode) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: pool manifest mode '" + manifest_mode +
+            "' does not match active mode '" + active_mode + "': " + manifest_path.string());
+    }
+
+    const auto* entries_v = root.find("entries");
+    if (entries_v == nullptr || !entries_v->is_array()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_opponent_pool: pool manifest missing 'entries' array: " +
+            manifest_path.string());
+    }
+    const auto& entries = entries_v->as_array();
+
+    c10::cuda::CUDAGuard device_guard(device_.index());
+
+    std::vector<PoolEntry> loaded;
+    loaded.reserve(entries.size());
+    std::unordered_set<std::string> seen_ids;
+    seen_ids.reserve(entries.size());
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (config_.max_pool_entries > 0 &&
+            loaded.size() >= static_cast<size_t>(config_.max_pool_entries)) {
+            break;
+        }
+        const json::JsonValue& item = entries[i];
+        const std::string item_label = "entries[" + std::to_string(i) + "]";
+        if (!item.is_object()) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_opponent_pool: " + item_label +
+                " must be an object: " + manifest_path.string());
+        }
+        const auto* id_v = item.find("id");
+        if (id_v == nullptr || !id_v->is_string() || id_v->as_string().empty()) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_opponent_pool: " + item_label +
+                " missing non-empty string 'id': " + manifest_path.string());
+        }
+        const std::string id = id_v->as_string();
+        if (!seen_ids.insert(id).second) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_opponent_pool: duplicate pool entry id '" + id +
+                "': " + manifest_path.string());
+        }
+        const auto* path_v = item.find("path");
+        if (path_v == nullptr || !path_v->is_string() || path_v->as_string().empty()) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_opponent_pool: pool entry '" + id +
+                "' missing non-empty string 'path': " + manifest_path.string());
+        }
+
+        try {
+            float weight = 1.0f;
+            if (const auto* wv = item.find("weight")) {
+                if (!wv->is_number()) {
+                    throw std::runtime_error("weight must be a number");
+                }
+                const double wd = wv->as_number();
+                if (!std::isfinite(wd) || wd < 0.0) {
+                    throw std::runtime_error(
+                        "weight must be finite and >= 0 (got " + std::to_string(wd) + ")");
+                }
+                weight = static_cast<float>(wd);
+                if (!std::isfinite(weight) || weight < 0.0f) {
+                    throw std::runtime_error(
+                        "weight overflows float or is invalid (got " + std::to_string(wd) + ")");
+                }
+            }
+
+            float elo = 1000.0f;
+            if (const auto* ev = item.find("elo")) {
+                if (!ev->is_number()) {
+                    throw std::runtime_error("elo must be a number");
+                }
+                const double ed = ev->as_number();
+                if (!std::isfinite(ed)) {
+                    throw std::runtime_error("elo must be finite");
+                }
+                elo = static_cast<float>(ed);
+                if (!std::isfinite(elo)) {
+                    throw std::runtime_error(
+                        "elo overflows float (got " + std::to_string(ed) + ")");
+                }
+            }
+
+            std::string tag;
+            if (const auto* tv = item.find("tag")) {
+                if (!tv->is_string()) {
+                    throw std::runtime_error("tag must be a string");
+                }
+                tag = tv->as_string();
+            }
+            std::string source;
+            if (const auto* sv = item.find("source")) {
+                if (!sv->is_string()) {
+                    throw std::runtime_error("source must be a string");
+                }
+                source = sv->as_string();
+            }
+            int64_t global_steps = -1;
+            if (const auto* gv = item.find("global_steps")) {
+                if (gv->is_number()) {
+                    try {
+                        global_steps = gv->as_int64();
+                    } catch (const std::exception&) {
+                        global_steps = -1;
+                    }
+                }
+            }
+
+            const std::filesystem::path raw_path(path_v->as_string());
+            std::filesystem::path entry_path =
+                raw_path.is_absolute() ? raw_path : (manifest_dir / raw_path);
+            entry_path = entry_path.lexically_normal();
+
+            std::error_code eec;
+            if (!std::filesystem::exists(entry_path, eec)) {
+                throw std::runtime_error(
+                    "path does not exist: " + entry_path.string());
+            }
+
+            auto models = clone_policy_models(template_models, device_);
+            if (std::filesystem::is_directory(entry_path, eec)) {
+                load_pool_entry_from_directory(
+                    entry_path, template_models, *models, obs_dim_, num_actions_, active_mode);
+            } else if (std::filesystem::is_regular_file(entry_path, eec)) {
+                std::string ext = entry_path.extension().string();
+                for (char& ch : ext) {
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                if (ext != ".npz") {
+                    throw std::runtime_error(
+                        "unsupported file type '" + entry_path.extension().string() +
+                        "' (expected checkpoint directory or .npz): " + entry_path.string());
+                }
+                try {
+                    (void)load_policy_weights_npz(
+                        entry_path, *models, obs_dim_, num_actions_, active_mode);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(std::string("npz load failed: ") + e.what());
+                }
+                freeze_policy_models(*models);
+            } else {
+                throw std::runtime_error(
+                    "path is not a regular file or directory: " + entry_path.string());
+            }
+
+            PoolEntry entry{};
+            entry.id = id;
+            entry.path = std::move(entry_path);
+            entry.tag = std::move(tag);
+            entry.source = std::move(source);
+            entry.weight = weight;
+            entry.elo = elo;
+            entry.global_steps = global_steps;
+            entry.models = std::move(models);
+            loaded.push_back(std::move(entry));
+        } catch (const std::exception& e) {
+            if (config_.pool_skip_incompatible) {
+                std::cerr << "[OpponentPool] Warning: skipping incompatible entry '" << id
+                          << "': " << e.what() << '\n';
+                continue;
+            }
+            throw std::runtime_error(
+                "PolicyVersionManager::load_opponent_pool: entry '" + id +
+                "' is incompatible: " + e.what());
+        }
+    }
+
+    pool_ = std::move(loaded);
+    last_selected_opponent_id_.clear();
+    last_pool_win_rate_ = -1.0f;
+    return pool_.size();
+}
+
+void PolicyVersionManager::save_pool_state(const std::filesystem::path& folder) const {
+    if (folder.empty()) {
+        throw std::runtime_error("PolicyVersionManager::save_pool_state: folder is empty");
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    if (ec) {
+        throw std::runtime_error(
+            "PolicyVersionManager::save_pool_state: failed to create directory " +
+            folder.string() + ": " + ec.message());
+    }
+    const std::filesystem::path state_path = folder / "POOL_STATE.json";
+    std::ofstream ofs(state_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.good()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::save_pool_state: failed to open " + state_path.string());
+    }
+    ofs << std::setprecision(9);
+    ofs << "{\n  \"version\": 1,\n  \"entries\": {";
+    for (size_t i = 0; i < pool_.size(); ++i) {
+        const PoolEntry& entry = pool_[i];
+        if (i > 0) {
+            ofs << ",";
+        }
+        const float safe_elo = std::isfinite(entry.elo) ? entry.elo : 1000.0f;
+        ofs << "\n    \"" << json_escape(entry.id) << "\": {\"elo\": " << safe_elo << "}";
+    }
+    if (!pool_.empty()) {
+        ofs << "\n  ";
+    }
+    ofs << "}\n}\n";
+    if (!ofs.good()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::save_pool_state: failed writing " + state_path.string());
+    }
+}
+
+bool PolicyVersionManager::load_pool_state(const std::filesystem::path& folder) {
+    if (folder.empty()) {
+        return false;
+    }
+    const std::filesystem::path state_path = folder / "POOL_STATE.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(state_path, ec) ||
+        !std::filesystem::is_regular_file(state_path, ec)) {
+        return false;
+    }
+
+    json::JsonValue root;
+    try {
+        root = json::JsonValue::parse(read_text_file_checked(state_path));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_pool_state: failed to parse " + state_path.string() +
+            ": " + e.what());
+    }
+    if (!root.is_object()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_pool_state: root must be an object: " +
+            state_path.string());
+    }
+    const auto* version_v = root.find("version");
+    if (version_v == nullptr || !version_v->is_number()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_pool_state: missing numeric 'version' (expected 1): " +
+            state_path.string());
+    }
+    int64_t version = 0;
+    try {
+        version = version_v->as_int64();
+    } catch (const std::exception&) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_pool_state: invalid 'version': " +
+            state_path.string());
+    }
+    if (version != 1) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_pool_state: unsupported version " +
+            std::to_string(version) + " (expected 1): " + state_path.string());
+    }
+    const auto* entries_v = root.find("entries");
+    if (entries_v == nullptr || !entries_v->is_object()) {
+        throw std::runtime_error(
+            "PolicyVersionManager::load_pool_state: missing 'entries' object: " +
+            state_path.string());
+    }
+
+    std::vector<std::pair<std::string, float>> updates;
+    const auto& entries_obj = entries_v->as_object();
+    updates.reserve(entries_obj.size());
+    for (const auto& [id, val] : entries_obj) {
+        if (!val.is_object()) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_pool_state: entry '" + id +
+                "' must be an object: " + state_path.string());
+        }
+        const auto* elo_v = val.find("elo");
+        if (elo_v == nullptr || !elo_v->is_number()) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_pool_state: entry '" + id +
+                "' missing numeric 'elo': " + state_path.string());
+        }
+        const double elo_d = elo_v->as_number();
+        if (!std::isfinite(elo_d)) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_pool_state: entry '" + id +
+                "' has non-finite elo: " + state_path.string());
+        }
+        const float elo_f = static_cast<float>(elo_d);
+        if (!std::isfinite(elo_f)) {
+            throw std::runtime_error(
+                "PolicyVersionManager::load_pool_state: entry '" + id +
+                "' elo overflows float: " + state_path.string());
+        }
+        updates.emplace_back(id, elo_f);
+    }
+
+    for (const auto& [id, elo] : updates) {
+        for (auto& entry : pool_) {
+            if (entry.id == id) {
+                entry.elo = elo;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 const PolicyVersion* PolicyVersionManager::select_opponent() const {
     return select_opponent(rng_);
 }
@@ -803,12 +1481,164 @@ bool PolicyVersionManager::select_opponent_and_copy(ModelSet& dst, uint64_t seed
 }
 
 bool PolicyVersionManager::select_opponent_and_copy(ModelSet& dst, std::mt19937_64& rng) const {
+    last_selected_opponent_id_.clear();
+
+    const bool pool_usable = !pool_.empty() && config_.pool_fraction > 0.0f;
+    bool use_pool = false;
+    if (pool_usable) {
+        if (versions_.empty() || config_.pool_fraction >= 1.0f) {
+            use_pool = true;
+        } else {
+            std::uniform_real_distribution<double> coin(0.0, 1.0);
+            use_pool = coin(rng) < static_cast<double>(config_.pool_fraction);
+        }
+    }
+
+    if (use_pool) {
+        const std::size_t idx = select_pool_index(rng);
+        const PoolEntry& entry = pool_[idx];
+        if (!entry.models) {
+            throw std::runtime_error(
+                "PolicyVersionManager::select_opponent_and_copy: selected pool entry '" +
+                entry.id + "' has null models");
+        }
+        copy_policy_weights(*entry.models, dst);
+        last_selected_opponent_id_ = entry.id;
+        return true;
+    }
+
+    // Legacy run-snapshot selection (unchanged when pool is empty/disabled).
     const PolicyVersion* opponent = select_opponent(rng);
     if (opponent == nullptr || !opponent->models) {
         return false;
     }
     copy_policy_weights(*opponent->models, dst);
     return true;
+}
+
+std::size_t PolicyVersionManager::select_pool_index(std::mt19937_64& rng) const {
+    const std::size_t n = pool_.size();
+    if (n == 0) {
+        return 0;
+    }
+    switch (config_.pool_sampling) {
+    case PoolSampling::Uniform: {
+        if (n == 1) {
+            return 0;
+        }
+        std::uniform_int_distribution<std::size_t> dist(0, n - 1);
+        return dist(rng);
+    }
+    case PoolSampling::Latest: {
+        bool any_steps = false;
+        int64_t best_steps = -1;
+        std::size_t best = n - 1;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (pool_[i].global_steps >= 0 &&
+                (!any_steps || pool_[i].global_steps >= best_steps)) {
+                any_steps = true;
+                best_steps = pool_[i].global_steps;
+                best = i;
+            }
+        }
+        return best;
+    }
+    case PoolSampling::Weighted: {
+        double total = 0.0;
+        for (const auto& entry : pool_) {
+            total += static_cast<double>(entry.weight);
+        }
+        if (!(total > 0.0) || !std::isfinite(total)) {
+            if (n == 1) {
+                return 0;
+            }
+            std::uniform_int_distribution<std::size_t> dist(0, n - 1);
+            return dist(rng);
+        }
+        std::uniform_real_distribution<double> dist(0.0, total);
+        const double r = dist(rng);
+        double acc = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            acc += static_cast<double>(pool_[i].weight);
+            if (r < acc) {
+                return i;
+            }
+        }
+        return n - 1;
+    }
+    case PoolSampling::Elo: {
+        double max_elo = static_cast<double>(pool_[0].elo);
+        for (const auto& entry : pool_) {
+            max_elo = std::max(max_elo, static_cast<double>(entry.elo));
+        }
+        std::vector<double> weights(n, 0.0);
+        double total = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double exponent =
+                (static_cast<double>(pool_[i].elo) - max_elo) / 400.0;
+            double w = std::pow(10.0, exponent);
+            if (!std::isfinite(w) || w < 0.0) {
+                w = 0.0;
+            }
+            weights[i] = w;
+            total += w;
+        }
+        if (!(total > 0.0) || !std::isfinite(total)) {
+            if (n == 1) {
+                return 0;
+            }
+            std::uniform_int_distribution<std::size_t> dist(0, n - 1);
+            return dist(rng);
+        }
+        std::uniform_real_distribution<double> dist(0.0, total);
+        const double r = dist(rng);
+        double acc = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            acc += weights[i];
+            if (r < acc) {
+                return i;
+            }
+        }
+        for (std::size_t i = n; i-- > 0;) {
+            if (weights[i] > 0.0) {
+                return i;
+            }
+        }
+        return n - 1;
+    }
+    }
+    return 0;
+}
+
+void PolicyVersionManager::set_pool_params(float pool_fraction, PoolSampling sampling) {
+    if (!std::isfinite(pool_fraction)) {
+        throw std::invalid_argument(
+            "PolicyVersionManager::set_pool_params: pool_fraction must be finite");
+    }
+    switch (sampling) {
+    case PoolSampling::Uniform:
+    case PoolSampling::Elo:
+    case PoolSampling::Latest:
+    case PoolSampling::Weighted:
+        break;
+    default:
+        throw std::invalid_argument(
+            "PolicyVersionManager::set_pool_params: invalid PoolSampling value");
+    }
+    config_.pool_fraction = std::clamp(pool_fraction, 0.0f, 1.0f);
+    config_.pool_sampling = sampling;
+}
+
+std::string PolicyVersionManager::last_selected_opponent_id() const {
+    return last_selected_opponent_id_;
+}
+
+void PolicyVersionManager::clear_last_selection() {
+    last_selected_opponent_id_.clear();
+}
+
+float PolicyVersionManager::pool_elo() const {
+    return cur_ratings_.get_rating_or("pool", config_.skill.initial_rating);
 }
 
 void PolicyVersionManager::ensure_skill_env_initialized() {
@@ -844,27 +1674,14 @@ void PolicyVersionManager::ensure_skill_env_initialized() {
         torch::TensorOptions().dtype(torch::kInt64).device(device_));
 }
 
-SkillMatchResult PolicyVersionManager::run_skill_matches(
+PolicyVersionManager::SkillBurstResult PolicyVersionManager::run_skill_burst(
     ModelSet& current_models,
+    ModelSet& opponent_models,
     const BatchedWelfordStat* obs_stat,
     float policy_temperature,
     float min_obs_std,
     float max_obs_mean_range)
 {
-    SkillMatchResult result{};
-    result.elo_rating = current_elo();
-    result.win_rate = last_win_rate_;
-
-    if (!config_.skill.enabled || versions_.empty()) {
-        return result;
-    }
-
-    ensure_skill_env_initialized();
-
-    c10::cuda::CUDAStreamGuard stream_guard(skill_env_view_->cuda_stream());
-    torch::NoGradGuard no_grad;
-    ModelTrainStateGuard train_guard(current_models);
-
     const cudaStream_t stream = skill_env_set_->stream();
     const int64_t n_envs = static_cast<int64_t>(skill_env_set_->num_envs());
     const int64_t c_per_env = static_cast<int64_t>(skill_env_set_->cars_per_env());
@@ -876,14 +1693,6 @@ SkillMatchResult PolicyVersionManager::run_skill_matches(
             {total_cars, obs_dim_},
             torch::TensorOptions().dtype(torch::kFloat32).device(device_));
     }
-
-    std::uniform_int_distribution<std::size_t> ver_dist(0, versions_.size() - 1);
-    PolicyVersion& old_version = versions_[ver_dist(rng_)];
-    if (!old_version.models) {
-        throw std::runtime_error(
-            "PolicyVersionManager::run_skill_matches: selected PolicyVersion has null models");
-    }
-    old_version.models->set_train(false);
 
     const int64_t new_team = std::uniform_int_distribution<int64_t>(0, 1)(rng_);
     const int64_t old_team = 1 - new_team;
@@ -941,7 +1750,7 @@ SkillMatchResult PolicyVersionManager::run_skill_matches(
         (void)new_lp;
 
         auto [old_actions, old_lp] = infer_policy_actions(
-            *old_version.models,
+            opponent_models,
             old_obs,
             old_masks,
             config_.skill.deterministic,
@@ -966,39 +1775,140 @@ SkillMatchResult PolicyVersionManager::run_skill_matches(
         skill_env_set_->reset_masked(nullptr);
     }
 
-    const int64_t new_goals = skill_new_goals_acc_.item<int64_t>();
-    const int64_t old_goals = skill_old_goals_acc_.item<int64_t>();
-    const int64_t total_goals = new_goals + old_goals;
+    SkillBurstResult burst{};
+    burst.new_goals = skill_new_goals_acc_.item<int64_t>();
+    burst.old_goals = skill_old_goals_acc_.item<int64_t>();
+    return burst;
+}
 
-    const std::string mode = mode_name();
-    float& r_new = cur_ratings_.get_rating(mode, config_.skill.initial_rating);
-    float& r_old = old_version.ratings.get_rating(mode, config_.skill.initial_rating);
+SkillMatchResult PolicyVersionManager::run_skill_matches(
+    ModelSet& current_models,
+    const BatchedWelfordStat* obs_stat,
+    float policy_temperature,
+    float min_obs_std,
+    float max_obs_mean_range)
+{
+    SkillMatchResult result{};
+    result.elo_rating = current_elo();
+    result.win_rate = last_win_rate_;
+    result.pool_ran = false;
+    result.pool_win_rate = -1.0f;
+    result.pool_elo = pool_elo();
+    result.pool_elo_delta = 0.0f;
+    result.pool_opponent_id.clear();
 
-    result.ran = true;
-    result.opponent_version_steps = old_version.global_steps;
-    result.new_goals = new_goals;
-    result.old_goals = old_goals;
-
-    if (total_goals == 0) {
-        result.win_rate = -1.0f;
-        result.elo_rating = r_new;
-        result.elo_delta = 0.0f;
-    } else {
-        const float win_rate =
-            static_cast<float>(new_goals) / static_cast<float>(total_goals);
-        const float expected =
-            1.0f / (1.0f + std::pow(10.0f, (r_old - r_new) / 400.0f));
-        const float delta = config_.skill.rating_inc * (win_rate - expected);
-
-        r_new += delta;
-        r_old -= delta;
-
-        result.win_rate = win_rate;
-        result.elo_rating = r_new;
-        result.elo_delta = delta;
+    if (!config_.skill.enabled || (versions_.empty() && pool_.empty())) {
+        return result;
     }
 
-    last_win_rate_ = result.win_rate;
+    ensure_skill_env_initialized();
+
+    c10::cuda::CUDAStreamGuard stream_guard(skill_env_view_->cuda_stream());
+    torch::NoGradGuard no_grad;
+    ModelTrainStateGuard train_guard(current_models);
+
+    if (!versions_.empty()) {
+        std::uniform_int_distribution<std::size_t> ver_dist(0, versions_.size() - 1);
+        PolicyVersion& old_version = versions_[ver_dist(rng_)];
+        if (!old_version.models) {
+            throw std::runtime_error(
+                "PolicyVersionManager::run_skill_matches: selected PolicyVersion has null models");
+        }
+        old_version.models->set_train(false);
+
+        const SkillBurstResult burst = run_skill_burst(
+            current_models,
+            *old_version.models,
+            obs_stat,
+            policy_temperature,
+            min_obs_std,
+            max_obs_mean_range);
+        const int64_t new_goals = burst.new_goals;
+        const int64_t old_goals = burst.old_goals;
+        const int64_t total_goals = new_goals + old_goals;
+
+        const std::string mode = mode_name();
+        float& r_new = cur_ratings_.get_rating(mode, config_.skill.initial_rating);
+        float& r_old = old_version.ratings.get_rating(mode, config_.skill.initial_rating);
+
+        result.ran = true;
+        result.opponent_version_steps = old_version.global_steps;
+        result.new_goals = new_goals;
+        result.old_goals = old_goals;
+
+        if (total_goals == 0) {
+            result.win_rate = -1.0f;
+            result.elo_rating = r_new;
+            result.elo_delta = 0.0f;
+        } else {
+            const float win_rate =
+                static_cast<float>(new_goals) / static_cast<float>(total_goals);
+            const float expected =
+                1.0f / (1.0f + std::pow(10.0f, (r_old - r_new) / 400.0f));
+            const float delta = config_.skill.rating_inc * (win_rate - expected);
+
+            r_new += delta;
+            r_old -= delta;
+
+            result.win_rate = win_rate;
+            result.elo_rating = r_new;
+            result.elo_delta = delta;
+        }
+
+        last_win_rate_ = result.win_rate;
+    }
+
+    if (!pool_.empty()) {
+        const std::size_t pool_idx = select_pool_index(rng_);
+        PoolEntry& entry = pool_[pool_idx];
+        if (!entry.models) {
+            throw std::runtime_error(
+                "PolicyVersionManager::run_skill_matches: selected pool entry '" + entry.id +
+                "' has null models");
+        }
+        entry.models->set_train(false);
+
+        const SkillBurstResult burst = run_skill_burst(
+            current_models,
+            *entry.models,
+            obs_stat,
+            policy_temperature,
+            min_obs_std,
+            max_obs_mean_range);
+        const int64_t total_goals = burst.new_goals + burst.old_goals;
+
+        float& r_pool = cur_ratings_.get_rating("pool", config_.skill.initial_rating);
+        float& r_opp = entry.elo;
+
+        result.pool_ran = true;
+        result.pool_opponent_id = entry.id;
+        result.pool_win_rate = -1.0f;
+        result.pool_elo = r_pool;
+        result.pool_elo_delta = 0.0f;
+
+        if (total_goals > 0) {
+            const float win_rate =
+                static_cast<float>(burst.new_goals) / static_cast<float>(total_goals);
+            const float expected =
+                1.0f / (1.0f + std::pow(10.0f, (r_opp - r_pool) / 400.0f));
+            float delta = config_.skill.rating_inc * (win_rate - expected);
+            if (!std::isfinite(delta)) {
+                delta = 0.0f;
+            }
+            delta = std::clamp(delta, -config_.skill.rating_inc, config_.skill.rating_inc);
+            if (!std::isfinite(r_pool + delta) || !std::isfinite(r_opp - delta)) {
+                delta = 0.0f;
+            }
+            r_pool += delta;
+            r_opp -= delta;
+
+            result.pool_win_rate = win_rate;
+            result.pool_elo = r_pool;
+            result.pool_elo_delta = delta;
+        }
+        last_pool_win_rate_ = result.pool_win_rate;
+    }
+
     last_skill_result_ = result;
     return result;
 }
@@ -1460,7 +2370,8 @@ SkillMatchResult PolicyVersionManager::on_update(
 
     if (config_.skill.enabled) {
         ++updates_since_skill_;
-        if (updates_since_skill_ >= config_.skill.update_interval && !versions_.empty()) {
+        if (updates_since_skill_ >= config_.skill.update_interval &&
+            (!versions_.empty() || !pool_.empty())) {
             updates_since_skill_ = 0;
             result = run_skill_matches(
                 current_models,

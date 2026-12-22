@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gigalearn_cuda/config.hpp"
 #include "gigalearn_cuda/env_set.cuh"
 #include "gigalearn_cuda/models.hpp"
 #include "gigalearn_cuda/torch_env_view.hpp"
@@ -116,6 +117,13 @@ struct PolicyVersionConfig {
     std::filesystem::path versions_dir{};
     SkillTrackerConfig skill{};
     GuardEvalConfig guard_eval{};
+
+    // Phase 5C external opponent pool (frozen per-mode pool manifest pool.json).
+    std::filesystem::path opponent_pool{};
+    PoolSampling pool_sampling = PoolSampling::Uniform;
+    bool pool_skip_incompatible = false;
+    int max_pool_entries = 0; // 0 = unlimited
+    float pool_fraction = 0.0f;
 };
 
 struct SkillRating {
@@ -135,6 +143,18 @@ struct PolicyVersion {
     SkillRating ratings{};
 };
 
+// Phase 5C: frozen external opponent pool entry (policy + optional shared_head).
+struct PoolEntry {
+    std::string id;
+    std::filesystem::path path;
+    std::string tag;
+    std::string source;
+    float weight = 1.0f;
+    float elo = 1000.0f;
+    int64_t global_steps = -1;
+    std::unique_ptr<ModelSet> models; // frozen policy + optional shared_head
+};
+
 struct SkillMatchResult {
     bool ran = false;
     int64_t opponent_version_steps = -1;
@@ -143,6 +163,13 @@ struct SkillMatchResult {
     float win_rate = -1.0f; // -1.0f when no goals were scored or not yet run
     float elo_rating = 1000.0f;
     float elo_delta = 0.0f;
+
+    // Phase 5C pool match additions.
+    bool pool_ran = false;
+    float pool_win_rate = -1.0f; // -1 when no goals / not run
+    float pool_elo = 1000.0f;
+    float pool_elo_delta = 0.0f;
+    std::string pool_opponent_id;
 };
 
 class PolicyVersionManager {
@@ -198,6 +225,46 @@ public:
     bool select_opponent_and_copy(ModelSet& dst) const;
     bool select_opponent_and_copy(ModelSet& dst, uint64_t seed) const;
     bool select_opponent_and_copy(ModelSet& dst, std::mt19937_64& rng) const;
+
+    // --- Phase 5C external opponent pool --------------------------------
+    // Loads pool.json (manifest file or directory containing pool.json), validates
+    // manifest version 1 + mode == active_mode, and loads every compatible entry
+    // into a frozen policy(+shared_head) ModelSet cloned from template_models.
+    // Incompatible entries throw std::runtime_error naming the entry id + reason,
+    // or log a warning to stderr and are skipped when pool_skip_incompatible is set.
+    std::size_t load_opponent_pool(
+        const ModelSet& template_models,
+        const std::string& active_mode);
+
+    // Hot-reload safe: clamps pool_fraction to [0, 1].
+    void set_pool_params(float pool_fraction, PoolSampling sampling);
+
+    [[nodiscard]] const std::vector<PoolEntry>& pool_entries() const noexcept {
+        return pool_;
+    }
+    [[nodiscard]] std::size_t pool_size() const noexcept { return pool_.size(); }
+    [[nodiscard]] bool has_opponents() const noexcept {
+        return !versions_.empty() ||
+               (!pool_.empty() && config_.pool_fraction > 0.0f);
+    }
+    [[nodiscard]] std::string last_selected_opponent_id() const;
+    void clear_last_selection();
+    [[nodiscard]] float pool_elo() const;
+    [[nodiscard]] float last_pool_win_rate() const noexcept {
+        return last_pool_win_rate_;
+    }
+    [[nodiscard]] float pool_fraction() const noexcept {
+        return config_.pool_fraction;
+    }
+    [[nodiscard]] PoolSampling pool_sampling() const noexcept {
+        return config_.pool_sampling;
+    }
+
+    // Persists/restores pool entry ELOs in <folder>/POOL_STATE.json
+    // ({"version":1,"entries":{"<id>":{"elo":1000.0}}}). Unknown ids are ignored
+    // on load; load returns false when the file does not exist.
+    void save_pool_state(const std::filesystem::path& folder) const;
+    bool load_pool_state(const std::filesystem::path& folder);
 
     SkillMatchResult run_skill_matches(
         ModelSet& current_models,
@@ -271,9 +338,22 @@ public:
     [[nodiscard]] torch::Device device() const noexcept { return device_; }
 
 private:
+    struct SkillBurstResult {
+        int64_t new_goals = 0;
+        int64_t old_goals = 0;
+    };
+
     void sort_and_prune_versions();
     void ensure_skill_env_initialized();
     void ensure_guard_env_initialized();
+    [[nodiscard]] std::size_t select_pool_index(std::mt19937_64& rng) const;
+    SkillBurstResult run_skill_burst(
+        ModelSet& current_models,
+        ModelSet& opponent_models,
+        const BatchedWelfordStat* obs_stat,
+        float policy_temperature,
+        float min_obs_std,
+        float max_obs_mean_range);
 
     PolicyVersionConfig config_{};
     GpuEnvSetConfig base_env_config_{};
@@ -282,11 +362,13 @@ private:
     torch::Device device_;
 
     // ADR-003 strict teardown order:
-    // skill_env_set_ MUST be declared BEFORE skill_env_view_, versions_, and scratch tensors
-    // so it is destroyed LAST after stream synchronization and allocator cache flush.
+    // skill_env_set_ MUST be declared BEFORE skill_env_view_, versions_, pool_ and
+    // scratch tensors so it is destroyed LAST after stream synchronization and
+    // allocator cache flush.
     std::unique_ptr<GpuEnvSet> skill_env_set_;
     std::unique_ptr<TorchEnvView> skill_env_view_;
     std::vector<PolicyVersion> versions_;
+    std::vector<PoolEntry> pool_;
 
     torch::Tensor skill_actions_i32_;
     torch::Tensor skill_norm_obs_;
@@ -305,8 +387,10 @@ private:
     SkillRating cur_ratings_{};
     SkillMatchResult last_skill_result_{};
     float last_win_rate_ = -1.0f;
+    float last_pool_win_rate_ = -1.0f;
     int64_t updates_since_skill_ = 0;
     mutable std::mt19937_64 rng_{};
+    mutable std::string last_selected_opponent_id_;
 };
 
 } // namespace gigalearn_cuda
