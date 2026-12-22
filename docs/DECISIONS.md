@@ -39,28 +39,76 @@ This document records the core architectural decisions for `GigaLearn-CUDA`, the
 
 ## ADR-003: Caller-Owned `cudaStream_t` and End-to-End CUDA Graph Capture
 
-- **Status:** Accepted
+- **Status:** Accepted & Implemented (`v1.0.0`, Phase 0–3)
 - **Context:**
   - `RocketSimBatchedEnv` in Python left `SimContext`'s stream as `nullptr` (legacy stream `0`), which forced `RLGym-CUDA` into a 3-segment CUDA Graph workaround around `sim.step_actions` and `sim.reset_masked`.
   - In C++, `rocketsim_cuda::SimContext(num_envs, cars_per_env, stream)` natively accepts a caller-owned `cudaStream_t`.
 - **Decision:**
-  1. `GigaLearn-CUDA` must always allocate and own a non-default stream (`cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)`) and pass it to `SimContext`, custom CUDA kernels, and LibTorch (`c10::cuda::CUDAStream` / `CUDAStreamGuard`).
-  2. Enforce strict RAII destruction order: `SimContext` and all GPU tensor buffers must be destroyed **before** `cudaStreamDestroy(stream)` (verified in `src/runtime_probe.cu`).
-  3. In Phase 3, pre-allocate fixed-address SoA/tensor buffers (`obs`, `action_masks`, `actions`, `rewards`, `terminated`, `truncated`, `d_reset_mask`) so the entire rollout step (`ObsKernel` → Policy Forward + Sampling → `ActionGather` → `SimContext::Step` × `tick_skip` → `Terminal/RewardKernel` → `SimContext::ResetEnvironmentsMasked` → `StateSetterKernel`) can be captured into a **single** `cudaGraph_t` / `cudaGraphExec_t` on the caller-owned stream.
+  1. `GigaLearn-CUDA` always allocates and owns a non-default stream (`cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)`) and passes it to `SimContext`, custom CUDA kernels, and LibTorch (`c10::cuda::CUDAStream` / `CUDAStreamGuard`).
+  2. Enforce strict RAII destruction order: all `at::cuda::CUDAGraph` / `CudaGraphHandle` objects, `PolicyVersionManager`, `PPOLearner`, `ExperienceBuffer`, `WelfordStat`, `TorchEnvView`, and `SimContext` must be synchronized, drained (`CUDACachingAllocator::emptyCache()`), and destroyed **before** `cudaStreamDestroy(stream)`.
+  3. Pre-allocate fixed-address SoA/tensor buffers (`obs`, `action_masks`, `actions`, `rewards`, `terminated`, `truncated`, `d_reset_mask`) so the rollout step can be captured into a **single** monolithic `cudaGraph_t` / `cudaGraphExec_t` (or `at::cuda::CUDAGraph`) on the caller-owned stream.
 - **Consequences:**
-  - **Pros:** Eliminates stream-0 capture failures (`cudaErrorStreamCaptureUnsupported`) and minimizes CPU launch latency across thousands of parallel arenas.
-  - **Cons:** Requires static buffer addresses and stream-ordered device RNG (`curandState` / Philox counters) inside captured regions.
+  - **Pros:** Eliminates stream-0 capture failures (`cudaErrorStreamCaptureUnsupported`) and cuts CPU launch latency across thousands of parallel arenas (`5.57M` env/s `1v1` rollout, `~2.3x–2.7x` higher `sps_env` in `Learner`).
+  - **Cons:** Requires static buffer addresses, stream-ordered device RNG (`curandStatePhilox4_32_10_t` / `CUDAGeneratorImpl`), and explicit exception-unwind capture guards.
 
 ---
 
 ## ADR-004: Phased Implementation Roadmap (Phase 0 → Phase 3)
 
-- **Status:** Accepted
+- **Status:** Completed (`v1.0.0`)
 - **Decision:** Execute `GigaLearn-CUDA` across four incremental, benchmark-gated phases:
 
 | Phase | Scope & Deliverables | Exit Gate |
 | :--- | :--- | :--- |
 | **Phase 0** *(Completed)* | Read-only `GigaLearn-Original` oracle (`86e11c38`), 18 project-scoped skills + `skills-lock.json`, AI-ready `AGENTS.md`/`GEMINI.md`, toolchain/LibTorch/RocketSim audit, C++20/CUDA/CMake scaffold (`gigalearn_cuda_core`), live `SimContext` smoke test, verified 1:1 docs | `cmake/build/ctest` (`gigalearn_cuda_smoke`) pass on `sm_120`; all 5 sibling repos clean |
-| **Phase 1** | Zero-copy GPU environment pipeline (`GpuEnvSet` over `SimContext`): `DefaultObs` / `DefaultObsPadded` / `AdvancedObs` CUDA kernels, `DefaultAction` + masking kernel, `KickoffState` / `FuzzedKickoffState` / `RandomState` GPU mutators, `GoalScoreCondition` / `NoTouchCondition` kernels, fused `CommonRewards` + `ZeroSumReward` kernels | Differential & parity tests vs `GigaLearn-Original` (`RLGC`) + rollout throughput benchmark exceeding `RLGym-CUDA` eager baseline |
-| **Phase 2** | Enable standalone CUDA 13 LibTorch (`GIGALEARN_ENABLE_TORCH=ON`): zero-copy `torch::from_blob` views, `Model` / `ModelSet` (`shared_head`, `policy`, `critic`, `MagSGD` / `Adam` / `AdamW`), GPU `ExperienceBuffer`, custom CUDA `GAE` scan kernel, GPU `WelfordStat`, `PPOLearner` + `Learner` training loop | End-to-end `1v0` / `1v1` PPO training convergence on RTX 5060 with `cudaMemcpy = 0` in hot path and higher agent/s than `RLGym-CUDA` (`~190k` agent/s) |
-| **Phase 3** | Full-iteration CUDA Graph capture on caller-owned `cudaStream_t`, Nsight Systems/Compute + `compute-sanitizer` optimization (`useHalfPrecision` / Tensor Cores), `PolicyVersionManager` + GPU self-play skill rating, and native C++ `RocketSimVis` UDP JSON + async metrics sender (no `pybind11`) | `compute-sanitizer` clean, sustained multi-million env/s & high PPO agent/s benchmarked in `docs/BENCHMARKS.md` |
+| **Phase 1** *(Completed)* | Zero-copy GPU environment pipeline (`GpuEnvSet` over `SimContext`): `DefaultObs` / `DefaultObsPadded` CUDA kernels, `DefaultAction` + masking kernel, `KickoffState` / `FuzzedKickoffState` / `RandomState` GPU mutators, `GoalScoreCondition` / `NoTouchCondition` / `TimeoutCondition` kernels, fused `CommonRewards` + `ZeroSumReward` kernels | Differential & parity tests (`gigalearn_cuda_parity`) + rollout benchmark exceeding `RLGym-CUDA` eager baseline (`4.44M` vs `1.58M` env/s `1v1`) |
+| **Phase 2** *(Completed)* | Standalone CUDA 13.4 LibTorch (`GIGALEARN_ENABLE_TORCH=ON`): zero-copy `torch::from_blob` views, `Model` / `ModelSet` (`shared_head`, `policy`, `critic`, `Adam`/`AdamW`), GPU `ExperienceBuffer`, custom CUDA `GAE` scan kernel, GPU `WelfordStat`, `PPOLearner` + `Learner` training loop | End-to-end `1v0` / `1v1` PPO training convergence on RTX 5060 with `cudaMemcpy = 0` in hot path (`297k`–`390k` agent/s vs `~190k` in `RLGym-CUDA`) |
+| **Phase 3** *(Completed, `v1.0.0`)* | Monolithic 1-step CUDA Graph capture (`--cuda-graph`), mixed-precision Tensor Cores (`--amp fp16|bf16` + GPU `CudaGradScaler`), `PolicyVersionManager` + GPU self-play/ELO (`--self-play --elo`), native C++ Winsock2 `RocketSimVis` UDP sender (`--render-env`, zero `pybind11`), CI workflow, `compute-sanitizer` check, and release `v1.0.0` benchmarks | CTest `3/3` (`TORCH=OFF`) & `4/4` (`TORCH=ON`, `9` torch tests), `5.57M` env/s rollout, `609k`–`629k` overall PPO agent/s, `0 NaN/Inf`, flat VRAM, sibling repos clean |
+
+---
+
+## ADR-005: Monolithic 1-Step CUDA Graph, Device-Counter Welford & Active-Batch Views
+
+- **Status:** Accepted & Implemented (`v1.0.0`)
+- **Context:**
+  - Capturing an entire `T`-step rollout (`T = 64` or `128`) as an unrolled `T`-step graph multiplies graph node count, instantiation time, and memory pool pressure linearly with `T`.
+  - Moreover, `--normalize-obs` (`BatchedWelfordStat`) originally passed host `int64_t count_` by value into CUDA kernels, which would freeze `count_` to its capture-time value across replays, while `--self-play` switches the active learning batch from `B` agents to `B / 2` agents without reallocating VRAM.
+- **Decision:**
+  1. **1-Step Graph + Device Step Index:** Capture **1** fixed-address rollout step (`Obs -> Welford Norm -> ModelSet Forward/Sampling/Critic -> Device-Indexed Store -> ActionGather -> SimContext::Step x tick_skip -> Terminal/Reward -> Telemetry Accum -> TruncBootstrap Critic -> ResetMasked -> StateSetter -> ++d_step_idx`) into `at::cuda::CUDAGraph` (and into `CudaGraphHandle` for `GpuEnvSet::step_and_reset_graphed`), replaying `T` times per update with constant ~25–35 graph nodes and `<5 ms` instantiation. Guard capture/teardown with a local RAII `RolloutGraphGuard` that aborts incomplete stream captures on exception unwind before synchronizing and destroying graphs.
+  2. **Device-Counter Welford (`d_count_`):** Maintain a `{1}` `kInt64` CUDA tensor `d_count_` updated via a 1-thread `k_add_i64` kernel after `BatchedWelfordStat::update` / `normalize` inside captured graphs, keeping `count_` `mutable` for lazy D2H sync in `const` accessors/checkpoint serialization.
+  3. **`ExperienceBuffer` Active-Batch Views (`set_active_batch_agents`):** Pre-allocate backing VRAM once for `[T, B_max, ...]` and expose contiguous `[T, active_batch_agents, ...]` slices via `torch::from_blob`, allowing `full_batch_graph_` (`B`) and `self_play_graph_` (`B/2`) to share one zero-reallocation buffer.
+- **Consequences:**
+  - **Pros:** Constant-size graph capture independent of `T`; `~2.3x–2.7x` rollout `sps_env` boost (`1v0` `765k -> 1.75M–2.06M`; `1v1` `1.45M -> 2.10M–2.41M`); full compatibility with `--normalize-obs` and `--self-play`; clean `--no-cuda-graph` eager fallback.
+  - **Cons:** Separate graph slots (`full_batch_graph_` vs. `self_play_graph_`) and fixed opponent team index (`old_team = 1`) during graphed self-play.
+
+---
+
+## ADR-006: Mixed Precision Tensor Cores (`--amp fp16|bf16`) & GPU `CudaGradScaler`
+
+- **Status:** Accepted & Implemented (`v1.0.0`)
+- **Context:**
+  - Discrete action masking (`-1e9f` logit fill) and exponentiated PPO importance ratios overflow `float16` (`max ~65504`) if evaluated inside `fp16` autocast, and PyTorch/LibTorch autocast caches converted weights across steps unless cleared after optimizer updates or disabled inside CUDA Graph captures.
+- **Decision:**
+  1. Keep all master model parameters and `Adam`/`AdamW` optimizer states in `torch::kFloat32`.
+  2. Wrap only `Model::forward()` calls in an RAII `CudaAutocastGuard` (`ATen/autocast_mode.h`) that disables autocast caching during CUDA Graph capture and calls `at::autocast::clear_cache()` when exiting the outermost guard so cached half/bfloat16 weights never go stale after `step_optims()`.
+  3. Cast `logits` and `values` back to `torch::kFloat32` immediately outside `CudaAutocastGuard` before `-1e9f` action masking, `log_softmax`, `multinomial`, `exp(logratio)`, and loss reduction.
+  4. Support `--amp bf16` (zero scaler, zero extra syncs) and `--amp fp16` via GPU-resident `CudaGradScaler` (`at::_amp_foreach_non_finite_check_and_unscale_` + `at::_amp_update_scale_`, using a 4-byte `found_inf_.item<float>()` guard per minibatch to skip `Adam::step()` cleanly on overflow).
+- **Consequences:**
+  - **Pros:** `0 NaN/Inf` across both `bf16` and `fp16`; `--cuda-graph --amp bf16` achieves the fastest `1v0` wall time (`34.416 s`, `609,354` overall agent/s, `~3.21x` vs `RLGym-CUDA`); `--amp fp16` cleanly handles overflow scaling (`amp_scale=32768`, `skips=1` in `1v0`; `amp_scale=65536`, `skips=0` in `1v1`).
+  - **Cons:** At compact `256x256` MLP widths, PPO update GEMMs are launch/bandwidth-bound, so AMP wall-time gains over FP32 CUDA Graph are modest until hidden widths scale (`512`–`1024`).
+
+---
+
+## ADR-007: Native C++ `RocketSimVisSender` (Zero `pybind11`) & GPU `PolicyVersionManager`
+
+- **Status:** Accepted & Implemented (`v1.0.0`)
+- **Context:**
+  - `GigaLearn-Original` embedded `pybind11` to stream arena states to `RocketSimVis` and report metrics, adding Python/GIL dependencies to a native C++ trainer.
+  - Self-play and ELO skill tracking require saving frozen historical policies, running opposing teams without host index scatter/gather, and periodically evaluating skill without corrupting the main training `GpuEnvSet`.
+- **Decision:**
+  1. **Pure Winsock2 `RocketSimVisSender` in `gigalearn_cuda_core`:** Implement UDP JSON serialization (`127.0.0.1:9273` default) directly in C++ using `<winsock2.h>` isolated strictly inside `src/rocketsimvis_sender.cpp` (opaque `socket_handle_` in `rocketsimvis_sender.hpp`, zero `pybind11`, zero LibTorch dependency so both CMake presets compile and test it). Preserve the strict zero-copy hot-path invariant by transferring only **1** `env_idx` on demand when `--render-env >= 0` (`CopyBallStateToHost(..., 1)`, `CopyCarStateToHost`, 34-byte boost-pad slice in `BLUE_TO_RLGYM_PAD_ORDER`).
+  2. **Non-Blocking GPU `PolicyVersionManager`:** Maintain frozen historical `ModelSet` snapshots (`shared_head` + `policy`), copy selected opponent weights in-place into a pre-allocated `frozen_opponent_models_` buffer (`NoGradGuard`, CUDA-Graph safe), partition Blue/Orange cars via zero-copy `slice(1, team, C, 2)`, and run periodic ELO bursts on an isolated small `GpuEnvSet` (`skill_env_set_`) using the live `obs_stat` normalization while skipping ELO updates on goal-less draws.
+- **Consequences:**
+  - **Pros:** Zero Python runtime dependency for live visualization or self-play; verified loopback UDP JSON schema parity (`gigalearn_cuda_vis_test`) and ELO/self-play lifecycle (`gigalearn_cuda_torch_test` + `1v1 --cuda-graph --self-play --elo`).
+  - **Cons:** Platform socket implementation currently targets Winsock2 on Windows x64 (POSIX `sys/socket.h` fallback can be added trivially inside `rocketsimvis_sender.cpp` without changing the public header).
+

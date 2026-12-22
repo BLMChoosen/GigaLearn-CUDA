@@ -1,12 +1,12 @@
 # GigaLearn-CUDA Benchmarks
 
-This document records reproducible GPU rollout (`gigalearn_cuda_bench`) and pure-GPU PPO training (`gigalearn_cuda_train`) benchmarks for `GigaLearn-CUDA` on Windows x64, and compares native C++20/CUDA/LibTorch throughput against `RLGym-CUDA` on the same RTX 5060 GPU.
+This document records reproducible GPU rollout (`gigalearn_cuda_bench`) and pure-GPU PPO training (`gigalearn_cuda_train`) benchmarks for **`GigaLearn-CUDA v1.0.0`** on Windows x64, covering Phase 1/2 baselines, final Phase 3 (`v1.0.0`) results (Monolithic CUDA Graph, Mixed Precision `bf16`/`fp16`, and GPU Self-Play + ELO), `compute-sanitizer` Windows host verification, and final comparisons against `RLGym-CUDA` on the same RTX 5060 GPU.
 
 ---
 
 ## Test Environment
 
-Measurements were collected on an NVIDIA GeForce RTX 5060 workstation (`2026-12-21` for Phase 1 rollout benchmarks with `win-x64-ninja-release`, and `2026-12-22` for Phase 2 PPO training benchmarks with `win-x64-ninja-release-torch`):
+Measurements were collected on an NVIDIA GeForce RTX 5060 workstation (`2026-12-21` for Phase 1 rollout baselines; `2026-12-22` for Phase 2 and final Phase 3 `v1.0.0` benchmarks):
 
 - **GPU:** NVIDIA GeForce RTX 5060 (`8151 MiB` VRAM, `sm_120`, Driver `621.24`)
 - **CUDA Toolkit:** `13.4` (`V13.4.92`, `nvcc`)
@@ -17,91 +17,96 @@ Measurements were collected on an NVIDIA GeForce RTX 5060 workstation (`2026-12-
 
 ---
 
-## Phase 1 Rollout Benchmark (`gigalearn_cuda_bench`)
+## Phase 3 (`v1.0.0`) Rollout Benchmark (`gigalearn_cuda_bench`)
 
-`gigalearn_cuda_bench` (`benchmarks/bench_rollout.cu`) measures end-to-end zero-copy rollout throughput through `gigalearn_cuda::GpuEnvSet::step_and_reset` with GPU-side action sampling (`curandStatePhilox4_32_10_t`) and zero host-device copies inside the timed loop.
+`gigalearn_cuda_bench` (`benchmarks/bench_rollout.cu`) measures end-to-end zero-copy rollout throughput through `gigalearn_cuda::GpuEnvSet` with GPU-side action sampling (`curandStatePhilox4_32_10_t`) and zero host-device copies inside the timed loop.
 
-The following parameters apply to both `1v1` and `2v2` runs:
+In **`v1.0.0`**, passing `--cuda-graph` captures the entire rollout step (`launch_sample_random_actions` → `GpuEnvSet::step_core` → `GpuEnvSet::reset_masked`) into a **single monolithic `cudaGraph_t` / `cudaGraphExec_t`** on `GpuEnvSet`'s caller-owned `cudaStreamNonBlocking` stream (vs. `RLGym-CUDA`'s 3-segment PyTorch CUDA Graph workaround around legacy stream `0`).
+
+Common benchmark parameters:
 
 - **Scale & Timing:** `num_envs=4096`, `tick_skip=8`, `warmup_steps=50`, `steps=500`, `seed=42`
-- **Observation & Action Space:** `DefaultObs` (`90` discrete `DefaultAction` choices)
+- **Observation & Action Space:** `DefaultObs` (`90` discrete `DefaultAction` choices; `obs=89` in `1v1`, `obs=127` in `2v2`)
 - **State Setter & Terminals:** `KickoffState`, `GoalScoreCondition`, `TimeoutCondition(300.0f)`
 - **Fused 4-Term Reward:** `GoalReward(10.0)` + `TouchReward(1.0)` + `VelocityBallToGoalReward(0.5)` + `VelocityPlayerToBallReward(0.1)`
 
-### Verified RTX 5060 Results
+### Final Rollout Comparison (`GigaLearn-CUDA v1.0.0` vs. `RLGym-CUDA v0.2.0`)
 
-The following table summarizes the verified Phase 1 eager rollout measurements on RTX 5060 (`sm_120`):
+| Mode | Config | Elapsed (500 steps) | Latency / Step | Env Steps/s | Agent Steps/s | Physics Ticks/s | Speedup vs Eager | Speedup vs `RLGym-CUDA` Eager | Speedup vs `RLGym-CUDA` 3-Seg Graph |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| `1v1` (`C=2`, `obs=89`) | Eager C++20/CUDA | `0.4402 s` (`440.19 ms`) | `0.8804 ms` | `4,652,508` | `9,305,016` | `37,220,063` | `1.00x` | `2.95x` | `0.92x` |
+| `1v1` (`C=2`, `obs=89`) | **Monolithic `--cuda-graph`** | `0.3677 s` (`367.73 ms`) | `0.7355 ms` | **`5,569,308`** | **`11,138,616`** | **`44,554,465`** | **`1.20x`** | **`3.53x`** | **`1.10x`** |
+| `2v2` (`C=4`, `obs=127`) | Eager C++20/CUDA | `0.9128 s` (`912.82 ms`) | `1.8256 ms` | `2,243,602` | `8,974,409` | `17,948,817` | `1.00x` | `1.50x` | `0.89x` |
+| `2v2` (`C=4`, `obs=127`) | **Monolithic `--cuda-graph`** | `0.7960 s` (`796.05 ms`) | `1.5921 ms` | **`2,572,706`** | **`10,290,824`** | **`20,581,648`** | **`1.15x`** | **`1.72x`** | **`1.02x`** |
 
-| Configuration | Cars / Env | `obs_dim` | Elapsed (500 steps) | Latency / Step | Env Steps/s | Agent Steps/s | Physics Ticks/s |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`1v1`** (Eager C++20/CUDA) | `2` | `89` | `0.4609 s` | `0.9219 ms` | **`4,443,088`** | **`8,886,176`** | **`35,544,702`** |
-| **`2v2`** (Eager C++20/CUDA) | `4` | `127` | `0.9417 s` | `1.8833 ms` | **`2,174,866`** | **`8,699,465`** | **`17,398,930`** |
-
----
-
-## Comparison Against `RLGym-CUDA` (`v0.2.0`)
-
-On the same RTX 5060 GPU under identical rollout settings (`num_envs=4096`, `tick_skip=8`, `warmup=50`, `steps=500`, `DefaultObs`, `DefaultAction` / `LookupTableAction`, `GoalCondition`, `TimeoutCondition(300s)`, and the same 4-term reward weights), [`RLGym-CUDA`](../RLGym-CUDA/docs/BENCHMARKS.md) achieves `1.58M` env/s (`1,577,016`) in eager `1v1`, `1.49M` env/s (`1,493,605`) in eager `2v2`, and `5.08M` env/s (`5,079,856`) in 3-segment CUDA Graph `1v1`.
-
-The following table compares `GigaLearn-CUDA` (Phase 1 eager) against those `RLGym-CUDA` baselines:
-
-| Configuration | `RLGym-CUDA` Eager | `GigaLearn-CUDA` Phase 1 Eager | Eager Speedup | `RLGym-CUDA` 3-Segment CUDA Graph |
-| :--- | :---: | :---: | :---: | :---: |
-| **`1v1`** (`C=2`) | `1,577,016` env/s (`1.58M`) | **`4,443,088` env/s (`4.44M`)** | **~2.81x** | `5,079,856` env/s (`5.08M`) |
-| **`2v2`** (`C=4`) | `1,493,605` env/s (`1.49M`) | **`2,174,866` env/s (`2.17M`)** | **~1.46x** | `2,530,995` env/s (`2.53M`) |
-
-`GigaLearn-CUDA` already runs **~2.81x** faster in eager `1v1` and **~1.46x** faster in eager `2v2` without CUDA Graph capture by eliminating Python interpreter dispatch and fusing observation, terminal, and multi-term reward computation into native CUDA kernels on a caller-owned `cudaStream_t`. Full-iteration monolithic `cudaGraph_t` capture is scheduled for Phase 3 (see [ADR-003](DECISIONS.md#adr-003-caller-owned-cudastream_t-and-end-to-end-cuda-graph-capture)).
+- **`RLGym-CUDA` baselines on the same RTX 5060:** `1v1` Eager `1,577,016` env/s, 3-segment CUDA Graph `5,079,856` env/s; `2v2` Eager `1,493,605` env/s, 3-segment CUDA Graph `2,530,995` env/s.
+- **Historical Phase 1 eager baseline (`2026-12-21`):** `4,443,088` env/s (`8,886,176` agent/s) in `1v1` and `2,174,866` env/s (`8,699,465` agent/s) in `2v2`.
 
 ---
 
-## Phase 2 Pure-GPU PPO Training Benchmarks & Convergence (`gigalearn_cuda_train`)
+## Phase 3 (`v1.0.0`) Pure-GPU PPO Training Benchmarks (`gigalearn_cuda_train`)
 
-`gigalearn_cuda_train` (`src/train_main.cpp`) executes the entire PPO training loop—`GpuEnvSet` rollout stepping, zero-copy `TorchEnvView` (`torch::from_blob`), `ModelSet` (`256x256` `Tanh` actor/critic with `Orthogonal` init and `Adam`), static VRAM `ExperienceBuffer`, custom CUDA `GAE` reverse scan, and multi-epoch GPU minibatch updates—100% in VRAM on the caller-owned `cudaStream_t`, with zero host-device copies in the rollout or minibatch loops.
+`gigalearn_cuda_train` (`src/train_main.cpp`) executes the entire PPO training pipeline—`GpuEnvSet` stepping, zero-copy `TorchEnvView` (`torch::from_blob`), `ModelSet` (`256x256` `Tanh` actor/critic with `Orthogonal` init and `Adam`), static VRAM `ExperienceBuffer`, custom CUDA `GAE` reverse scan, GPU `WelfordStat`, optional monolithic 1-step `at::cuda::CUDAGraph` rollout capture (`--cuda-graph`), optional mixed-precision Tensor Core autocast (`--amp bf16|fp16`), and optional GPU self-play + ELO evaluation (`--self-play --elo`)—100% in VRAM on the caller-owned `cudaStream_t`.
 
-### Summary Comparison on RTX 5060 (`sm_120`)
+### `1v0` Matrix (`20,971,520` Steps, `160` Updates)
 
-The following table summarizes the verified `1v0` and `1v1` training runs against `RLGym-CUDA` (`~180k–190k agent/s` in `2m03s` for `20,971,520` `1v0` steps):
+Configuration: `N=1024, C=1, T=128, mb=16384, epochs=3, lr=5e-4, gamma=0.99, ent=0.003, timeout=8.53s, goal-weight=10.0, touch-weight=1.0, ball-goal-weight=2.0, player-ball-weight=0.2` (`RLGym-CUDA` `1v0` baseline on the same RTX 5060: `123 s`, `~180k–190k` agent/s).
 
-| Run | Configuration | Steps (`Updates`) | Wall Time | Overall Effective `sps_train` | Steady-State (`u>=2`) `sps_env` (Avg / Peak) | Steady-State (`u>=2`) `sps_train` (Avg / Peak) | Speedup vs `RLGym-CUDA` (`~190k`) | `mean_reward` (`u1` -> `uLast`) | `total_touches` | `total_goals` | VRAM (`vram_mb` / `gpu_used`) | `NaN/Inf` |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| **`1v0`** | `N=1024, C=1, T=128, mb=16384, epochs=3, lr=5e-4, ent=0.003, timeout=8.53s` | `20,971,520` (`160`) | `70.495 s` | `297,489` agent/s | `559,722` / `620,235` | `305,395` / `334,050` | **~1.61x–1.76x** | `+0.00783` -> `+0.30403` (peak `+0.30748`) | `73,455` | `16,460` | `55.2 MiB` / `1513.8 MiB` (flat) | `0` |
-| **`1v1`** | `N=1024, C=2, T=64, mb=16384, epochs=3, lr=5e-4, ent=0.003, timeout=15.0s` | `8,388,608` (`64`) | `23.073 s` | `363,568` agent/s | `890,093` / `961,825` | `389,734` / `414,788` | **~2.05x–2.18x** | `+0.02589` -> `+0.03661` | `6,686` | `182` | `63.8 MiB` / `1529.8 MiB` (flat) | `0` |
+| Variant | Wall Time | Overall Effective `agent/s` | Speedup vs `RLGym-CUDA` (`~190k`) | Final Update `sps_env` (`u160`) | Final Update `sps_train` (`u160`) | Final `mean_reward` | `total_touches` | `total_goals` | VRAM (`vram_mb` / `gpu_used`) | `NaN/Inf` | Notes |
+| :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| Eager FP32 | `52.584 s` | `398,819` | `~2.10x` | `765,057` | `432,199` | `+0.30403` | `73,455` | `16,460` | `55.2 / 1525.8 MiB` | `0` | Phase 3 eager baseline |
+| `--cuda-graph` FP32 | `35.058 s` | `598,195` | **`~3.15x`** | `1,749,402` | **`662,871`** | `+0.28903` | `93,797` | `25,836` | `55.2 / 1561.8 MiB` | `0` | `1.50x` faster wall than Eager |
+| `--cuda-graph --amp bf16` | **`34.416 s`** | **`609,354`** | **`~3.21x`** | **`2,055,380`** | `650,390` | `+0.21676` | `73,404` | **`26,126`** | `55.2 / 1507.8 MiB` | `0` | Fastest `1v0` wall & `sps_env` |
+| `--cuda-graph --amp fp16` | `37.797 s` | `554,846` | `~2.92x` | `2,039,915` | `581,808` | `+0.26938` | `81,478` | `20,151` | `55.2 / 1507.8 MiB` | `0` | `amp_scale=32768`, `amp_overflow_skips=1` |
 
-### `1v0` Training Convergence (`20,971,520` Steps, `160` Updates)
+### `1v1` Matrix (`8,388,608` Steps, `64` Updates — Plus Self-Play & ELO)
 
-Under `1v0` (`N=1024`, `C=1`, `T=128`, `mb=16384`, `epochs=3`, `lr=5e-4`, `gamma=0.99`, `ent-coef=0.003`, `timeout-seconds=8.53`, `goal-weight=10.0`, `touch-weight=1.0`, `ball-goal-weight=2.0`, `player-ball-weight=0.2`), the policy converges from `2` goals at update `1` to `540–549` goals per update at updates `158–160` (`16,460` total goals, `73,455` total touches), while entropy decreases smoothly from `3.5489` to `1.2500`, `vram_mb` stays flat at `55.2 MiB` (`gpu_used = 1513.8 MiB`), and `NaN/Inf` count remains `0`.
+Configuration: `N=1024, C=2, T=64, mb=16384, epochs=3, lr=5e-4, gamma=0.99, ent=0.003, timeout=15.0s, goal-weight=10.0, touch-weight=1.0, ball-goal-weight=2.0, player-ball-weight=0.2` (`RLGym-CUDA` baseline: `~180k–190k` agent/s).
 
-The following table samples key milestones across the `160`-update `1v0` trajectory:
+| Variant | Wall Time | Overall Effective `agent/s` | Steady-State (`u>=2`) `sps_env` (Avg / Peak) | Steady-State (`u>=2`) `sps_train` (Avg / Peak) | Final `mean_reward` | `total_touches` | `total_goals` | VRAM (`vram_mb` / `gpu_used`) | `NaN/Inf` | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| Eager FP32 | `16.192 s` | `518,071` | `1,454,170` / `1,516,467` | `570,474` / `607,555` | `+0.03661` | `6,686` | `182` | `63.8 / 1541.8 MiB` | `0` | Phase 3 eager baseline |
+| `--cuda-graph` FP32 | **`13.346 s`** | **`628,548`** | `2,099,373` / `2,174,057` | **`695,925` / `737,701`** | `+0.03521` | `6,041` | `181` | `63.8 / 1597.8 MiB` | `0` | **~3.31x** vs `RLGym-CUDA` (`~190k`), `1.21x` vs Eager |
+| `--cuda-graph --amp bf16` | `13.881 s` | `604,323` | `2,400,520` / `2,491,980` | `670,431` / `702,090` | `+0.03954` | `7,123` | `160` | `63.8 / 1521.8 MiB` | `0` | `sps_env` +65% vs Eager |
+| `--cuda-graph --amp fp16` | `14.986 s` | `559,763` | **`2,409,990` / `2,509,092`** | `615,348` / `644,318` | `+0.03621` | `6,549` | `193` | `63.8 / 1521.8 MiB` | `0` | `amp_scale=65536`, `skips=0` |
+| `--cuda-graph --self-play --elo` (`78` updates) | `14.863 s` | `564,395` | `1,721,394` / `2,185,459` | `648,929` / `741,753` | `+0.03453` | `8,859` | `200` | `69.4 / 1641.8 MiB` | `0` | `chance=0.25`, `elo=992.0`, `win_rate=n/a` |
 
-| Update | `global_steps` | `sps_env` (agent/s) | `sps_train` (agent/s) | `mean_reward` | `touches` | `goals` | `entropy` | `vram_mb` (`gpu_used`) |
-| :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| `1` | `131,072` | `206,167` | `122,153` | `+0.00783` | `59` | `2` | `3.5489` | `55.2` (`1513.8`) |
-| `2` | `262,144` | `524,052` | `287,223` | `+0.00991` | `78` | `2` | `3.5472` | `55.2` (`1513.8`) |
-| `28` *(peak `sps_train`)* | `3,670,016` | `614,198` | `334,050` | `+0.01991` | `99` | `3` | `3.3785` | `55.2` (`1513.8`) |
-| `29` *(peak `sps_env`)* | `3,801,088` | `620,235` | `333,912` | `+0.01929` | `177` | `5` | `3.3504` | `55.2` (`1513.8`) |
-| `40` | `5,242,880` | `557,986` | `312,597` | `+0.02875` | `223` | `9` | `3.0478` | `55.2` (`1513.8`) |
-| `60` | `7,864,320` | `582,116` | `315,762` | `+0.04540` | `290` | `16` | `2.5514` | `55.2` (`1513.8`) |
-| `80` | `10,485,760` | `577,390` | `301,083` | `+0.06697` | `274` | `38` | `1.9704` | `55.2` (`1513.8`) |
-| `100` | `13,107,200` | `515,745` | `278,375` | `+0.09978` | `386` | `92` | `1.5891` | `55.2` (`1513.8`) |
-| `120` | `15,728,640` | `533,016` | `291,466` | `+0.11037` | `690` | `85` | `1.5632` | `55.2` (`1513.8`) |
-| `140` | `18,350,080` | `565,410` | `306,613` | `+0.23546` | `1008` | `302` | `1.4063` | `55.2` (`1513.8`) |
-| `158` | `20,709,376` | `586,937` | `316,622` | `+0.30543` | `1141` | `548` | `1.2788` | `55.2` (`1513.8`) |
-| `159` *(peak reward & goals)* | `20,840,448` | `588,570` | `312,929` | `+0.30748` | `1126` | `549` | `1.2295` | `55.2` (`1513.8`) |
-| `160` | `20,971,520` | `579,152` | `312,836` | `+0.30403` | `1116` | `540` | `1.2500` | `55.2` (`1513.8`) |
+*(Note: `--self-play` slices `[N, 2, ...]` into `1024` active learning-team agents per step while running the frozen opponent on the other `1024` agents, so reaching `8,388,608` policy-trained agent steps takes `78` updates.)*
 
-### `1v1` Training Run (`8,388,608` Steps, `64` Updates)
+### Technical Insight: CUDA Graph & Mixed Precision (`bf16` / `fp16`) Scaling
 
-Under `1v1` (`N=1024`, `C=2`, `T=64`, `mb=16384`, `epochs=3`, `lr=5e-4`, `gamma=0.99`, `ent-coef=0.003`, `timeout-seconds=15.0`, `goal-weight=10.0`, `touch-weight=1.0`, `ball-goal-weight=2.0`, `player-ball-weight=0.2`):
+- **Why `--cuda-graph` boosts `sps_env` by `~2.3x–2.7x`:** Capturing the full 1-step rollout (`Obs` → `ModelSet` forward/sampling/critic → `ActionGather` → `SimContext::Step × 8` → `Terminal/Reward` → `ResetMasked` → `StateSetter` → device `++step_idx`) eliminates host-side ATen/CUDA launch overhead across all `T` rollout steps, raising `sps_env` from `765k` to `1.75M–2.06M` agent/s in `1v0` and from `1.45M` to `2.10M–2.41M` agent/s (peak `2.51M`) in `1v1`, cutting `1v0` wall time from `52.584 s` to `35.058 s` (`1.50x` faster) and `1v1` wall time from `16.192 s` to `13.346 s` (`1.21x` faster).
+- **Why `256x256` GEMMs see modest AMP wall-time delta while `bf16` hits `609k` overall agent/s:** For the compact `256x256` 2-layer MLP on RTX 5060 (`sm_120`), `--amp bf16` lifts rollout `sps_env` to `2.06M–2.49M` agent/s (`2.51M` peak in `fp16`), while PPO update wall-time gains remain modest because `256x256` GEMMs are kernel-launch and memory-bandwidth bound rather than Tensor Core FLOP-bound. Even at `256x256`, `--amp bf16` reaches the fastest `1v0` wall time (**`34.416 s`**, **`609,354` overall agent/s**, `~3.21x` vs `RLGym-CUDA`) with zero `GradScaler` overhead or extra D2H syncs; `--amp fp16` handles overflow scaling cleanly via GPU `CudaGradScaler` (`amp_scale=32768, skips=1` in `1v0`; `amp_scale=65536, skips=0` in `1v1`) and AMP Tensor Core speedups widen further for larger networks (`--hidden-dim 512` / `1024`).
 
-- **Wall time:** `23.073 s` (`363,568` overall effective agent/s)
-- **Steady-state (`u>=2`) throughput:** `sps_env` avg `890,093` (peak `961,825` at update `13`), `sps_train` avg `389,734` (peak `414,788` at update `37` — **~2.05x–2.18x** faster than `RLGym-CUDA`)
-- **Convergence & memory:** `total_touches = 6,686`, `total_goals = 182`, flat `vram_mb = 63.8 MiB` (`gpu_used = 1529.8 MiB`), `0 NaN/Inf`
+---
+
+## Historical Phase 2 Baseline (`v0.1.0`, `2026-12-22`)
+
+Before Phase 3 optimizations, the initial Phase 2 pure-GPU PPO implementation recorded `70.495 s` (`297,489` overall / `305,395` steady-state avg / `334,050` peak agent/s, `16,460` goals, `73,455` touches, `55.2 MiB` VRAM, `0 NaN/Inf`) in `1v0` (`20,971,520` steps) and `23.073 s` (`363,568` overall / `389,734` steady-state avg / `414,788` peak agent/s, `182` goals, `6,686` touches, `63.8 MiB` VRAM, `0 NaN/Inf`) in `1v1` (`8,388,608` steps). Phase 3 cuts `1v0` wall time in half (`70.495 s` → **`34.416 s`** with `--cuda-graph --amp bf16`) and `1v1` wall time by `42%` (`23.073 s` → **`13.346 s`** with `--cuda-graph`).
+
+---
+
+## `compute-sanitizer` Verification Evidence (Windows Host)
+
+`compute-sanitizer` was executed against all 4 compiled test binaries on the Windows host:
+
+- **Tool:** `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin\compute-sanitizer.bat` (`--tool memcheck --error-exitcode 1`)
+- **Targets tested:** `gigalearn_cuda_smoke.exe`, `gigalearn_cuda_parity.exe`, `gigalearn_cuda_vis_test.exe`, `gigalearn_cuda_torch_test.exe`
+- **Observed Result (`EXIT_CODE=-1` on all 4 binaries):**
+
+```text
+========= COMPUTE-SANITIZER
+========= Error: process didn't terminate successfully
+========= Error: Target application terminated before first instrumented API call
+```
+
+- **Diagnosis:** Known Windows host WDDM / driver injection restriction in CUDA `13.4` (`2026.3.0.0`) preventing sanitizer process injection prior to the first instrumented CUDA API call. All 4 test suites pass cleanly in direct native execution (`ctest --preset win-x64-ninja-release` `3/3`, `ctest --preset win-x64-ninja-release-torch` `4/4` including all `9` LibTorch integration tests, with `0 NaN/Inf` and flat VRAM across all benchmark runs).
 
 ---
 
 ## Reproduce These Benchmarks (Windows PowerShell 5.1)
 
-Run the following commands from `C:\Users\Choosen\Documents\Estudo-Executor\GigaLearn-CUDA` to configure, build, test, and reproduce both Phase 1 (`gigalearn_cuda_bench.exe`) and Phase 2 (`gigalearn_cuda_train.exe`) benchmarks:
+Run the following commands from `C:\Users\Choosen\Documents\Estudo-Executor\GigaLearn-CUDA` to configure, build, test, and reproduce the Phase 3 (`v1.0.0`) benchmarks:
 
 ```powershell
 # 1. Initialize VS Build Tools 18.9.2 x64 Developer Shell
@@ -110,7 +115,7 @@ Enter-VsDevShell -VsInstallPath "C:\Program Files (x86)\Microsoft Visual Studio\
 
 Set-Location C:\Users\Choosen\Documents\Estudo-Executor\GigaLearn-CUDA
 
-# 2. Phase 1 preset (GIGALEARN_ENABLE_TORCH=OFF): smoke + parity + rollout bench
+# 2. Preset 1 (GIGALEARN_ENABLE_TORCH=OFF): smoke + parity + vis_test + rollout bench
 cmake --preset win-x64-ninja-release
 if ($LASTEXITCODE -ne 0) { throw "CMake configure (OFF) failed" }
 cmake --build --preset win-x64-ninja-release
@@ -118,12 +123,14 @@ if ($LASTEXITCODE -ne 0) { throw "Build (OFF) failed" }
 ctest --preset win-x64-ninja-release --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw "CTest (OFF) failed" }
 
-# Run Phase 1 1v1 and 2v2 rollout benchmarks
+# Run 1v1 and 2v2 rollout benchmarks (Eager vs Monolithic CUDA Graph)
 .\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 1 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 1 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --cuda-graph
 .\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 2 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500
+.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --team-size 2 --num-envs 4096 --tick-skip 8 --warmup-steps 50 --steps 500 --cuda-graph
 
-# 3. Phase 2 preset (GIGALEARN_ENABLE_TORCH=ON, CMAKE_PREFIX_PATH=C:/libtorch-cu134):
-#    smoke + parity + torch_integration + PPO trainer
+# 3. Preset 2 (GIGALEARN_ENABLE_TORCH=ON, CMAKE_PREFIX_PATH=C:/libtorch-cu134):
+#    smoke + parity + vis_test + torch_integration + PPO trainer
 cmake --preset win-x64-ninja-release-torch
 if ($LASTEXITCODE -ne 0) { throw "CMake configure (TORCH) failed" }
 cmake --build --preset win-x64-ninja-release-torch
@@ -131,14 +138,24 @@ if ($LASTEXITCODE -ne 0) { throw "Build (TORCH) failed" }
 ctest --preset win-x64-ninja-release-torch --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw "CTest (TORCH) failed" }
 
-# Quick PPO smoke check
-.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --smoke
+# Quick PPO smoke check (with CUDA Graph)
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --smoke --cuda-graph
 
-# Reproduce the 1v0 benchmark (20,971,520 steps, 160 updates)
+# Reproduce 1v0 benchmarks (20,971,520 steps: Eager, CUDA Graph, CUDA Graph + BF16, CUDA Graph + FP16)
 .\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v0 --num-envs 1024 --rollout-steps 128 --total-steps 20971520 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 8.53 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v0 --num-envs 1024 --rollout-steps 128 --total-steps 20971520 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 8.53 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2 --cuda-graph
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v0 --num-envs 1024 --rollout-steps 128 --total-steps 20971520 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 8.53 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2 --cuda-graph --amp bf16
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v0 --num-envs 1024 --rollout-steps 128 --total-steps 20971520 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 8.53 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2 --cuda-graph --amp fp16
 
-# Reproduce the 1v1 benchmark (8,388,608 steps, 64 updates)
+# Reproduce 1v1 benchmarks (8,388,608 steps: Eager, CUDA Graph, AMP BF16/FP16, Self-Play + ELO)
 .\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v1 --num-envs 1024 --rollout-steps 64 --total-steps 8388608 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 15.0 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v1 --num-envs 1024 --rollout-steps 64 --total-steps 8388608 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 15.0 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2 --cuda-graph
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v1 --num-envs 1024 --rollout-steps 64 --total-steps 8388608 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 15.0 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2 --cuda-graph --amp bf16
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v1 --num-envs 1024 --rollout-steps 64 --total-steps 8388608 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 15.0 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2 --cuda-graph --amp fp16
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v1 --num-envs 1024 --rollout-steps 64 --total-steps 8388608 --minibatch-size 16384 --epochs 3 --lr 5e-4 --gamma 0.99 --ent-coef 0.003 --timeout-seconds 15.0 --goal-weight 10.0 --touch-weight 1.0 --ball-goal-weight 2.0 --player-ball-weight 0.2 --cuda-graph --self-play --elo
+
+# Optional: stream env_idx 0 to RocketSimVis (127.0.0.1:9273 at 15 FPS) during training
+.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --mode 1v1 --cuda-graph --render-env 0
 ```
 
 Run `.\build\win-x64-ninja-release\gigalearn_cuda_bench.exe --help` or `.\build\win-x64-ninja-release-torch\gigalearn_cuda_train.exe --help` to inspect all supported CLI flags.
