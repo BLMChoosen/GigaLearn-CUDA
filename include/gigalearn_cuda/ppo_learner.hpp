@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 
 namespace gigalearn_cuda {
 
@@ -29,6 +30,9 @@ struct PPOLearnerConfig {
     bool normalize_entropy = false;
     bool deterministic = false;
     bool clip_vloss = false;
+    AmpMode amp_mode = AmpMode::None;
+    float amp_init_scale = 65536.0f;
+    int64_t amp_growth_interval = 2000;
 
     PartialModelConfig shared_head{};
     PartialModelConfig policy{
@@ -56,6 +60,8 @@ struct PPOMetrics {
     float approx_kl = 0.0f;
     float clip_fraction = 0.0f;
     int64_t num_minibatches = 0;
+    float amp_scale = 1.0f;
+    int64_t amp_overflow_skips = 0;
 };
 
 class PPOLearner {
@@ -106,6 +112,7 @@ public:
     [[nodiscard]] torch::Device device() const noexcept { return device_; }
     [[nodiscard]] ModelSet& models() noexcept { return models_; }
     [[nodiscard]] const ModelSet& models() const noexcept { return models_; }
+    [[nodiscard]] const CudaGradScaler& grad_scaler() const noexcept { return *grad_scaler_; }
 
 private:
     int64_t obs_dim_ = 0;
@@ -113,6 +120,7 @@ private:
     PPOLearnerConfig config_{};
     torch::Device device_;
     ModelSet models_;
+    std::optional<CudaGradScaler> grad_scaler_;
 };
 
 } // namespace gigalearn_cuda

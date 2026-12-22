@@ -59,6 +59,17 @@ void validate_ppo_config(
     if (!std::isfinite(cfg.reward_clip_range) || cfg.reward_clip_range < 0.0f) {
         throw std::invalid_argument("PPOLearner: reward_clip_range must be finite and >= 0");
     }
+    if (cfg.amp_mode != AmpMode::None &&
+        cfg.amp_mode != AmpMode::Fp16 &&
+        cfg.amp_mode != AmpMode::Bf16) {
+        throw std::invalid_argument("PPOLearner: unknown amp_mode");
+    }
+    if (!std::isfinite(cfg.amp_init_scale) || cfg.amp_init_scale <= 0.0f) {
+        throw std::invalid_argument("PPOLearner: amp_init_scale must be finite and > 0");
+    }
+    if (cfg.amp_growth_interval <= 0) {
+        throw std::invalid_argument("PPOLearner: amp_growth_interval must be > 0");
+    }
     if (!cfg.policy.is_valid()) {
         throw std::invalid_argument("PPOLearner: policy PartialModelConfig is invalid");
     }
@@ -80,6 +91,16 @@ PPOLearner::PPOLearner(
     , device_(device)
 {
     validate_ppo_config(obs_dim_, num_actions_, config_);
+    if (config_.amp_mode != AmpMode::None && !device_.is_cuda()) {
+        throw std::invalid_argument("PPOLearner: AMP modes (fp16/bf16) require a CUDA device");
+    }
+    grad_scaler_.emplace(
+        device_,
+        config_.amp_init_scale,
+        2.0,
+        0.5,
+        config_.amp_growth_interval,
+        config_.amp_mode == AmpMode::Fp16);
     make_models(
         /*make_critic=*/true,
         obs_dim_,
@@ -143,18 +164,26 @@ void PPOLearner::infer_actions_and_values(
     torch::NoGradGuard no_grad;
     models_.set_train(false);
 
-    torch::Tensor features = obs;
-    if (auto* shared = models_.get("shared_head")) {
-        features = shared->forward(features);
-    }
+    torch::Tensor logits;
+    torch::Tensor values;
+    {
+        CudaAutocastGuard autocast_guard(config_.amp_mode);
+        torch::Tensor features = obs;
+        if (auto* shared = models_.get("shared_head")) {
+            features = shared->forward(features);
+        }
 
-    torch::Tensor logits = models_.get("policy")->forward(features);
+        logits = models_.get("policy")->forward(features);
+        values = models_.get("critic")->forward(features).squeeze(-1);
+    }
+    logits = logits.to(torch::kFloat32);
+    values = values.to(torch::kFloat32);
+
     auto [actions, log_probs] = sample_masked_actions(
         logits,
         action_masks,
         config_.deterministic,
         config_.policy_temperature);
-    torch::Tensor values = models_.get("critic")->forward(features).squeeze(-1);
 
     out_actions = std::move(actions);
     out_log_probs = std::move(log_probs);
@@ -165,11 +194,16 @@ torch::Tensor PPOLearner::infer_critic(const torch::Tensor& obs) {
     torch::NoGradGuard no_grad;
     models_.set_train(false);
 
-    torch::Tensor features = obs;
-    if (auto* shared = models_.get("shared_head")) {
-        features = shared->forward(features);
+    torch::Tensor values;
+    {
+        CudaAutocastGuard autocast_guard(config_.amp_mode);
+        torch::Tensor features = obs;
+        if (auto* shared = models_.get("shared_head")) {
+            features = shared->forward(features);
+        }
+        values = models_.get("critic")->forward(features).squeeze(-1);
     }
-    return models_.get("critic")->forward(features).squeeze(-1);
+    return values.to(torch::kFloat32);
 }
 
 torch::Tensor PPOLearner::infer_policy_probs(
@@ -179,11 +213,16 @@ torch::Tensor PPOLearner::infer_policy_probs(
     torch::NoGradGuard no_grad;
     models_.set_train(false);
 
-    torch::Tensor features = obs;
-    if (auto* shared = models_.get("shared_head")) {
-        features = shared->forward(features);
+    torch::Tensor logits;
+    {
+        CudaAutocastGuard autocast_guard(config_.amp_mode);
+        torch::Tensor features = obs;
+        if (auto* shared = models_.get("shared_head")) {
+            features = shared->forward(features);
+        }
+        logits = models_.get("policy")->forward(features);
     }
-    torch::Tensor logits = models_.get("policy")->forward(features);
+    logits = logits.to(torch::kFloat32);
     return masked_log_probs(logits, action_masks, config_.policy_temperature).probs;
 }
 
@@ -212,6 +251,7 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
     const bool train_critic = config_.critic_lr > 0.0;
 
     int64_t mb_count = 0;
+    int64_t overflow_skips = 0;
 
     for (int epoch = 0; epoch < config_.epochs; ++epoch) {
         const torch::Tensor perm = buffer.sample_permutation();
@@ -220,12 +260,21 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
             const int64_t end = std::min(start + effective_mb_size, total_samples);
             const MinibatchView mb = buffer.get_minibatch(perm, start, end);
 
-            torch::Tensor features = mb.obs;
-            if (shared_model != nullptr) {
-                features = shared_model->forward(features);
-            }
+            torch::Tensor logits;
+            torch::Tensor new_value;
+            {
+                CudaAutocastGuard autocast_guard(config_.amp_mode);
+                torch::Tensor features = mb.obs;
+                if (shared_model != nullptr) {
+                    features = shared_model->forward(features);
+                }
 
-            torch::Tensor logits = policy_model->forward(features);
+                logits = policy_model->forward(features);
+                new_value = critic_model->forward(features).squeeze(-1);
+            }
+            logits = logits.to(torch::kFloat32);
+            new_value = new_value.to(torch::kFloat32);
+
             const MaskedCategorical cat =
                 masked_log_probs(logits, mb.action_masks, config_.policy_temperature);
             torch::Tensor new_log_prob =
@@ -235,8 +284,6 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
                 config_.mask_entropy,
                 config_.normalize_entropy);
             torch::Tensor entropy_mean = entropy.mean();
-
-            torch::Tensor new_value = critic_model->forward(features).squeeze(-1);
 
             torch::Tensor logratio = new_log_prob - mb.log_probs;
             torch::Tensor ratio = logratio.exp();
@@ -274,9 +321,21 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
 
             if (total_loss.defined()) {
                 models_.zero_grads(/*set_to_none=*/true);
-                total_loss.backward();
-                clip_grad_norm_device(all_params, config_.max_grad_norm);
-                models_.step_optims();
+                if (grad_scaler_->is_enabled()) {
+                    grad_scaler_->scale_loss(total_loss).backward();
+                    if (grad_scaler_->unscale_and_check(all_params)) {
+                        clip_grad_norm_device(all_params, config_.max_grad_norm);
+                        models_.step_optims();
+                    } else {
+                        models_.zero_grads(/*set_to_none=*/true);
+                        ++overflow_skips;
+                    }
+                    grad_scaler_->update();
+                } else {
+                    total_loss.backward();
+                    clip_grad_norm_device(all_params, config_.max_grad_norm);
+                    models_.step_optims();
+                }
             }
 
             {
@@ -305,12 +364,15 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
     metrics.approx_kl = (approx_kl_sum * inv_mb).item<float>();
     metrics.clip_fraction = (clip_frac_sum * inv_mb).item<float>();
     metrics.num_minibatches = mb_count;
+    metrics.amp_scale = grad_scaler_->current_scale();
+    metrics.amp_overflow_skips = overflow_skips;
 
     if (!std::isfinite(metrics.policy_loss) ||
         !std::isfinite(metrics.value_loss) ||
         !std::isfinite(metrics.entropy) ||
         !std::isfinite(metrics.approx_kl) ||
-        !std::isfinite(metrics.clip_fraction)) {
+        !std::isfinite(metrics.clip_fraction) ||
+        !std::isfinite(metrics.amp_scale)) {
         throw std::runtime_error(
             "PPOLearner::learn: non-finite PPO metric detected (NaN/Inf)");
     }

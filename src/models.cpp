@@ -1,5 +1,8 @@
 #include "gigalearn_cuda/models.hpp"
 
+#include <ATen/autocast_mode.h>
+#include <ATen/ops/_amp_foreach_non_finite_check_and_unscale.h>
+#include <ATen/ops/_amp_update_scale.h>
 #include <torch/nn/init.h>
 #include <torch/nn/modules/activation.h>
 #include <torch/nn/modules/linear.h>
@@ -379,9 +382,11 @@ MaskedCategorical masked_log_probs(
     }
 
     constexpr float kDisabledLogit = -1e9f;
+    torch::Tensor logits_f32 =
+        (logits.scalar_type() == torch::kFloat32) ? logits : logits.to(torch::kFloat32);
     torch::Tensor valid_mask = action_masks.to(torch::kBool);
     torch::Tensor scaled_logits =
-        (temperature != 1.0f) ? (logits / temperature) : logits;
+        (temperature != 1.0f) ? (logits_f32 / temperature) : logits_f32;
     torch::Tensor masked_logits = scaled_logits.masked_fill(~valid_mask, kDisabledLogit);
     torch::Tensor log_probs = torch::log_softmax(masked_logits, -1);
     torch::Tensor probs = log_probs.exp();
@@ -434,6 +439,164 @@ torch::Tensor masked_entropy(
         }
     }
     return ent;
+}
+
+AmpMode parse_amp_mode(const std::string& mode) {
+    const std::string upper = to_upper_ascii(mode);
+    if (upper == "NONE" || upper == "OFF" || upper == "FP32") {
+        return AmpMode::None;
+    }
+    if (upper == "FP16") {
+        return AmpMode::Fp16;
+    }
+    if (upper == "BF16") {
+        return AmpMode::Bf16;
+    }
+    throw std::invalid_argument(
+        "Unknown AMP mode '" + mode + "' (expected none, fp16, or bf16)");
+}
+
+const char* amp_mode_name(AmpMode mode) noexcept {
+    switch (mode) {
+    case AmpMode::None:
+        return "none";
+    case AmpMode::Fp16:
+        return "fp16";
+    case AmpMode::Bf16:
+        return "bf16";
+    }
+    return "none";
+}
+
+CudaAutocastGuard::CudaAutocastGuard(AmpMode mode, bool cache_enabled) {
+    if (mode == AmpMode::None) {
+        return;
+    }
+
+    at::ScalarType target_dtype = at::kHalf;
+    if (mode == AmpMode::Fp16) {
+        target_dtype = at::kHalf;
+    } else if (mode == AmpMode::Bf16) {
+        target_dtype = at::kBFloat16;
+    } else {
+        throw std::invalid_argument("CudaAutocastGuard: unknown AmpMode");
+    }
+
+    prev_enabled_ = at::autocast::is_autocast_enabled(at::kCUDA);
+    prev_dtype_ = at::autocast::get_autocast_dtype(at::kCUDA);
+    prev_cache_enabled_ = at::autocast::is_autocast_cache_enabled();
+
+    at::autocast::increment_nesting();
+    at::autocast::set_autocast_enabled(at::kCUDA, true);
+    at::autocast::set_autocast_dtype(at::kCUDA, target_dtype);
+    at::autocast::set_autocast_cache_enabled(prev_cache_enabled_ && cache_enabled);
+    active_ = true;
+}
+
+CudaAutocastGuard::~CudaAutocastGuard() noexcept {
+    if (!active_) {
+        return;
+    }
+    at::autocast::set_autocast_enabled(at::kCUDA, prev_enabled_);
+    at::autocast::set_autocast_dtype(at::kCUDA, prev_dtype_);
+    at::autocast::set_autocast_cache_enabled(prev_cache_enabled_);
+    at::autocast::decrement_nesting();
+    if (!prev_enabled_) {
+        at::autocast::clear_cache();
+    }
+}
+
+CudaGradScaler::CudaGradScaler(
+    torch::Device device,
+    float init_scale,
+    double growth_factor,
+    double backoff_factor,
+    int64_t growth_interval,
+    bool enabled)
+    : device_(device)
+    , enabled_(enabled)
+    , growth_factor_(growth_factor)
+    , backoff_factor_(backoff_factor)
+    , growth_interval_(growth_interval)
+{
+    if (!std::isfinite(init_scale) || init_scale <= 0.0f) {
+        throw std::invalid_argument("CudaGradScaler: init_scale must be finite and > 0");
+    }
+    if (!std::isfinite(growth_factor_) || growth_factor_ <= 1.0) {
+        throw std::invalid_argument("CudaGradScaler: growth_factor must be finite and > 1");
+    }
+    if (!std::isfinite(backoff_factor_) || backoff_factor_ <= 0.0 || backoff_factor_ >= 1.0) {
+        throw std::invalid_argument("CudaGradScaler: backoff_factor must be in (0, 1)");
+    }
+    if (growth_interval_ <= 0) {
+        throw std::invalid_argument("CudaGradScaler: growth_interval must be > 0");
+    }
+
+    if (enabled_) {
+        if (!device_.is_cuda()) {
+            throw std::invalid_argument("CudaGradScaler: enabled scaler requires a CUDA device");
+        }
+        const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+        const auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(device_);
+        scale_ = torch::full({}, init_scale, f32_opts);
+        growth_tracker_ = torch::zeros({}, i32_opts);
+        found_inf_ = torch::zeros({}, f32_opts);
+    }
+}
+
+float CudaGradScaler::current_scale() const {
+    if (!enabled_ || !scale_.defined()) {
+        return 1.0f;
+    }
+    return scale_.item<float>();
+}
+
+torch::Tensor CudaGradScaler::scale_loss(const torch::Tensor& loss) const {
+    if (!enabled_) {
+        return loss;
+    }
+    return loss * scale_;
+}
+
+bool CudaGradScaler::unscale_and_check(const std::vector<torch::Tensor>& params) {
+    if (!enabled_) {
+        return true;
+    }
+    torch::NoGradGuard no_grad;
+
+    std::vector<torch::Tensor> grads;
+    grads.reserve(params.size());
+    for (const auto& param : params) {
+        const auto& grad = param.grad();
+        if (grad.defined()) {
+            grads.push_back(grad);
+        }
+    }
+
+    found_inf_.zero_();
+    has_unscaled_ = !grads.empty();
+    if (grads.empty()) {
+        return true;
+    }
+
+    const torch::Tensor inv_scale = 1.0f / scale_;
+    at::_amp_foreach_non_finite_check_and_unscale_(grads, found_inf_, inv_scale);
+    return found_inf_.item<float>() == 0.0f;
+}
+
+void CudaGradScaler::update() {
+    if (!enabled_ || !has_unscaled_) {
+        return;
+    }
+    torch::NoGradGuard no_grad;
+    at::_amp_update_scale_(
+        scale_,
+        growth_tracker_,
+        found_inf_,
+        growth_factor_,
+        backoff_factor_,
+        growth_interval_);
+    has_unscaled_ = false;
 }
 
 torch::Tensor clip_grad_norm_device(

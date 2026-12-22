@@ -170,6 +170,77 @@ struct MaskedCategorical {
     bool mask_entropy = false,
     bool normalize_entropy = false);
 
+enum class AmpMode : uint8_t {
+    None = 0,
+    Fp16 = 1,
+    Bf16 = 2
+};
+
+[[nodiscard]] AmpMode parse_amp_mode(const std::string& mode);
+[[nodiscard]] const char* amp_mode_name(AmpMode mode) noexcept;
+
+class CudaAutocastGuard {
+public:
+    explicit CudaAutocastGuard(AmpMode mode, bool cache_enabled = true);
+    ~CudaAutocastGuard() noexcept;
+
+    CudaAutocastGuard(const CudaAutocastGuard&) = delete;
+    CudaAutocastGuard& operator=(const CudaAutocastGuard&) = delete;
+    CudaAutocastGuard(CudaAutocastGuard&&) = delete;
+    CudaAutocastGuard& operator=(CudaAutocastGuard&&) = delete;
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+
+private:
+    bool active_ = false;
+    bool prev_enabled_ = false;
+    torch::ScalarType prev_dtype_ = torch::kFloat32;
+    bool prev_cache_enabled_ = true;
+};
+
+class CudaGradScaler {
+public:
+    CudaGradScaler(
+        torch::Device device,
+        float init_scale = 65536.0f,
+        double growth_factor = 2.0,
+        double backoff_factor = 0.5,
+        int64_t growth_interval = 2000,
+        bool enabled = true);
+
+    CudaGradScaler(const CudaGradScaler&) = delete;
+    CudaGradScaler& operator=(const CudaGradScaler&) = delete;
+    CudaGradScaler(CudaGradScaler&&) noexcept = default;
+    CudaGradScaler& operator=(CudaGradScaler&&) noexcept = default;
+    ~CudaGradScaler() = default;
+
+    [[nodiscard]] bool is_enabled() const noexcept { return enabled_; }
+    [[nodiscard]] const torch::Tensor& scale() const noexcept { return scale_; }
+    [[nodiscard]] const torch::Tensor& growth_tracker() const noexcept { return growth_tracker_; }
+    [[nodiscard]] const torch::Tensor& found_inf() const noexcept { return found_inf_; }
+    [[nodiscard]] float current_scale() const;
+
+    [[nodiscard]] torch::Tensor scale_loss(const torch::Tensor& loss) const;
+
+    // Unscales defined gradients in-place and checks for NaN/Inf on GPU.
+    // Returns true if finite (safe to clip and step), false if overflow occurred.
+    [[nodiscard]] bool unscale_and_check(const std::vector<torch::Tensor>& params);
+
+    // Updates scale_ and growth_tracker_ after unscale_and_check().
+    void update();
+
+private:
+    torch::Device device_;
+    bool enabled_ = true;
+    double growth_factor_ = 2.0;
+    double backoff_factor_ = 0.5;
+    int64_t growth_interval_ = 2000;
+    torch::Tensor scale_;
+    torch::Tensor growth_tracker_;
+    torch::Tensor found_inf_;
+    bool has_unscaled_ = false;
+};
+
 // Device-only L2 gradient norm clipping without CPU synchronization (.item()).
 torch::Tensor clip_grad_norm_device(
     const std::vector<torch::Tensor>& params,
