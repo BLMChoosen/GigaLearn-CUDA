@@ -4,12 +4,12 @@
 
 **Zero-Copy Native C++20 / CUDA / LibTorch PPO Engine over `RocketSim-CUDA`**
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-brightgreen.svg)]()
+[![Release](https://img.shields.io/badge/Release-v1.1.0-brightgreen.svg)](https://github.com/BLMChoosen/GigaLearn-CUDA/releases/tag/v1.1.0)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](https://en.cppreference.com/w/cpp/20)
 [![CUDA](https://img.shields.io/badge/CUDA-13.4%20(sm__120)-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
 [![CMake](https://img.shields.io/badge/CMake-3.24%2B%20%7C%20Ninja-064F8C?logo=cmake&logoColor=white)](https://cmake.org/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey.svg)]()
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Linux%20x64%20presets-lightgrey.svg)]()
 
 <br>
 
@@ -21,10 +21,11 @@
 
 </div>
 
-> **Current Status — `v1.0.0` (Phase 3 Complete — Open-Source Release Ready):**
-> `GigaLearn-CUDA v1.0.0` completes the full pure-GPU RL stack on a caller-owned `cudaStreamNonBlocking` stream (`CUDA 13.4`, `sm_120`, LibTorch `2.16.0+cu134`): monolithic 1-step CUDA Graph rollout capture (`--cuda-graph`), Tensor Core mixed precision (`--amp fp16|bf16`), GPU `PolicyVersionManager` self-play & ELO tracking (`--self-play --elo`), native C++ Winsock2 `RocketSimVis` UDP streaming (`--render-env`, zero `pybind11`), and GitHub Actions CI (`.github/workflows/ci.yml`). On NVIDIA GeForce RTX 5060 (`sm_120`):
+> **Current Status — `v1.1.0` (Phase 4 Complete — SSL Harness + Linux/Multi-GPU Ready):**
+> `GigaLearn-CUDA v1.0.0` completed the full pure-GPU RL stack on a caller-owned `cudaStreamNonBlocking` stream (`CUDA 13.4`, `sm_120`, LibTorch `2.16.0+cu134`): monolithic 1-step CUDA Graph rollout capture (`--cuda-graph`), Tensor Core mixed precision (`--amp fp16|bf16`), GPU `PolicyVersionManager` self-play & ELO tracking (`--self-play --elo`), native C++ `RocketSimVis` UDP streaming (`--render-env`, zero `pybind11`), and GitHub Actions CI (`.github/workflows/ci.yml`). **`v1.1.0`** adds the SSL harness: GPU aerial curriculum mutators (`shot_striker`, `save_defense`, `aerial`, `air_dribble`, `double_tap`, `wall_play`, `weighted`), `ReplayStateSetter` (`GLR1` flat binary + `tools/prepare_replays.py`), extra fused rewards (`air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `save_boost`, `demo`, `zero_sum`, `team_spirit`), configurable sized/LayerNorm networks, dynamic `config.json` with strict C++ clamp/hot-reload, rich reward-invariant `metrics.jsonl`, `tools/supervisor.py` (cooldown + auto-rollback, dry-run/rule/LLM), Linux presets + POSIX sockets + `device_id` + optional NCCL multi-GPU (`--rank/--local-rank/--world-size`). On NVIDIA GeForce RTX 5060 (`sm_120`):
 > - **Rollout Throughput (`gigalearn_cuda_bench`, `N=4096`, `tick_skip=8`, `--cuda-graph`):** **`5,569,308` env/s** (`11.14M` agent/s, `44.55M` ticks/s) in `1v1` (**`3.53x`** vs `RLGym-CUDA` eager, **`1.10x`** vs `RLGym-CUDA` 3-segment graph) and **`2,572,706` env/s** (`10.29M` agent/s) in `2v2` (**`1.72x`** vs `RLGym-CUDA` eager, **`1.02x`** vs `RLGym-CUDA` 3-segment graph).
 > - **Pure-GPU PPO (`gigalearn_cuda_train`):** **`609,354` overall agent/s** (`34.416 s`, `26,126` goals, **`2,055,380` `sps_env`**) in `1v0` (`20.97M` steps) with `--cuda-graph --amp bf16` (**~3.21x** faster than `RLGym-CUDA`'s `~180k–190k` agent/s in `123 s`), and **`628,548` overall agent/s** (`13.346 s`, `737,701` peak `sps_train`) in `1v1` (`8.39M` steps) with `--cuda-graph` (**~3.31x** vs `RLGym-CUDA`), with flat VRAM (`55.2 MiB` / `63.8 MiB`) and `0 NaN/Inf`.
+> - **Linux/multi-GPU note:** Linux presets (`sm_89` for RTX 4000 Ada / L40S) and NCCL paths are compile-guarded and syntactically audited; run `ctest` on the Linux server before long runs. See [docs/DEPLOY_LINUX_MULTIGPU.md](docs/DEPLOY_LINUX_MULTIGPU.md).
 
 ---
 
@@ -34,7 +35,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. Physics Engine** | [`RocketSim`](../RocketSim) (`rocketsim-cuda` `v0.1.10`) | C++20 + CUDA SoA physics (`SimContext`, Soccar 1v0–3v3, 4-wheel suspension, boost pads, `GameEventTracker`, goal-mouth SDF fix in `0.1.10`) | Multi-arena GPU stepping + zero-copy device pointers |
 | **2. Python RL Layer** | [`RLGym-CUDA`](../RLGym-CUDA) (`rlgym-cuda` `v0.2.0`) | Python `3.14` + PyTorch `2.11.0+cu128` zero-copy DLPack wrapper matching `RLGym v2` | Up to **`5.08M` env/s** (`1v1`, 3-segment CUDA Graphs) and **`~180k–190k` agent/s** end-to-end PPO (`1v0`, RTX 5060) |
-| **3. Native C++ Trainer** | **`GigaLearn-CUDA`** (`v1.0.0`, Release Ready) | Native C++20 + CUDA `13.4` + LibTorch `2.16.0+cu134` zero-copy PPO engine directly consuming `SimContext` SoA pointers without Python | **`5.57M` env/s** (`1v1`, `11.14M` agent/s) monolithic CUDA Graph rollout; **`609k` overall agent/s** (`1v0`, `26,126` goals in `34.4 s`) & **`629k` overall agent/s** (`1v1`) PPO on RTX 5060 (`sm_120`); CTest `3/3` (`TORCH=OFF`) & `4/4` (`TORCH=ON`) passing |
+| **3. Native C++ Trainer** | **`GigaLearn-CUDA`** (`v1.1.0`, SSL Harness) | Native C++20 + CUDA `13.4` + LibTorch `2.16.0+cu134` zero-copy PPO engine directly consuming `SimContext` SoA pointers without Python | **`5.57M` env/s** (`1v1`, `11.14M` agent/s) monolithic CUDA Graph rollout; **`609k` overall agent/s** (`1v0`, `26,126` goals in `34.4 s`) & **`629k` overall agent/s** (`1v1`) PPO on RTX 5060 (`sm_120`); CTest `4/4` (`TORCH=OFF`) & `6/6` (`TORCH=ON`) passing; `pytest tests/python` `12/12` |
 
 ### Reference Oracles (Strictly Read-Only)
 
@@ -58,7 +59,7 @@
 
 ---
 
-## Core Capabilities (`v1.0.0`)
+## Core Capabilities (`v1.1.0`)
 
 ### Phase 1 — Zero-Copy GPU Environment Pipeline (`gigalearn_cuda_core`)
 
@@ -117,14 +118,17 @@ python -m pytest tests\python -q
 ```
 
 CTest: `4/4` (`TORCH=OFF`, adds `gigalearn_cuda_phase4`) and `6/6` (`TORCH=ON`, adds `gigalearn_cuda_phase4_torch`); `pytest tests/python` `12/12`.
-## Release `v1.0.0` & CTest Summary
+
+---
+
+## Release `v1.1.0` & CTest Summary
 
 Verified on `NVIDIA GeForce RTX 5060` (`sm_120`, Driver `621.24`, CUDA `13.4`, VS `18.9.2`, LibTorch `2.16.0+cu134`):
 
 | Preset | `GIGALEARN_ENABLE_TORCH` | CTest Result | Covered Suites |
 | :--- | :---: | :---: | :--- |
-| **`win-x64-ninja-release`** | `OFF` | **`3 / 3` PASS** | `gigalearn_cuda_smoke` (`v1.0.0`), `gigalearn_cuda_parity` (`7` tests incl. CUDA Graph parity), `gigalearn_cuda_vis_test` (UDP loopback JSON/pad-order/quaternion test) |
-| **`win-x64-ninja-release-torch`** | `ON` | **`4 / 4` PASS** | All `3` core suites + `gigalearn_cuda_torch_test` (**`9` torch integration tests** incl. CUDA Graph smoke, `bf16`/`fp16` AMP smoke, `PolicyVersionManager` & ELO) |
+| **`win-x64-ninja-release`** | `OFF` | **`4 / 4` PASS** | `gigalearn_cuda_smoke` (`v1.1.0`), `gigalearn_cuda_parity` (`7` tests incl. CUDA Graph parity), `gigalearn_cuda_phase4` (curriculum/replay/reward/config tests), `gigalearn_cuda_vis_test` (UDP loopback JSON/pad-order/quaternion test) |
+| **`win-x64-ninja-release-torch`** | `ON` | **`6 / 6` PASS** | All `4` core suites + `gigalearn_cuda_torch_test` (**`9` torch integration tests** incl. CUDA Graph smoke, `bf16`/`fp16` AMP smoke, `PolicyVersionManager` & ELO) + `gigalearn_cuda_phase4_torch` (configurable network, hot-reload, distributed no-op) |
 
 ---
 
@@ -190,7 +194,7 @@ if ($LASTEXITCODE -ne 0) { throw "CTest (TORCH) failed" }
 Expected `gigalearn_cuda_smoke` output (`torch_linked : false` under `win-x64-ninja-release`, `torch_linked : true` under `win-x64-ninja-release-torch`):
 
 ```text
-GigaLearn-CUDA v1.0.0
+GigaLearn-CUDA v1.1.0
   cuda_device_count : 1
   device_name       : NVIDIA GeForce RTX 5060
   compute_cap       : sm_120
@@ -212,7 +216,7 @@ GigaLearn-CUDA/
 ├── .gitattributes
 ├── .gitignore
 ├── AGENTS.md                      # AI engineering rules, invariants, PowerShell 5.1 commands
-├── CMakeLists.txt                 # C++20/CUDA 20 build (v1.0.0), RocketSim::CUDA & LibTorch targets
+├── CMakeLists.txt                 # C++20/CUDA 20 build (v1.1.0), RocketSim::CUDA & LibTorch targets
 ├── CMakePresets.json              # win-x64-ninja-release & win-x64-ninja-release-torch presets
 ├── GEMINI.md                      # Antigravity entrypoint & progressive skill disclosure index
 ├── LICENSE                        # MIT License
@@ -243,7 +247,7 @@ GigaLearn-CUDA/
 │   ├── state_setter.cuh           # KickoffState, FuzzedKickoffState & RandomState GPU mutators
 │   ├── terminal_reward.cuh        # Terminal conditions & fused 7-term ZeroSum reward kernels
 │   ├── torch_env_view.hpp         # Zero-copy torch::from_blob & CUDAStream bridge
-│   ├── version.hpp                # Version macros and constexpr constants (1.0.0)
+│   ├── version.hpp                # Version macros and constexpr constants (1.1.0)
 │   ├── welford_kernel.cuh         # Pure-CUDA scalar & batched Welford (host & device-count) launchers
 │   └── welford_stat.hpp           # GPU WelfordStat & BatchedWelfordStat wrappers
 ├── src/
@@ -276,9 +280,9 @@ GigaLearn-CUDA/
 
 ## Documentation
 
-- **[Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Verified Phase 1–3 rollout (`1v1`, `2v2`) and PPO training (`1v0`, `1v1`, `--cuda-graph`, `--amp bf16|fp16`, `--self-play --elo`) RTX 5060 measurements, `compute-sanitizer` Windows host evidence, comparison against `RLGym-CUDA`, and reproducible PowerShell 5.1 commands.
+- **[Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** - Verified Phase 1-3 rollout (`1v1`, `2v2`) and PPO training (`1v0`, `1v1`, `--cuda-graph`, `--amp bf16|fp16`, `--self-play --elo`) plus Phase 4 curriculum validation on RTX 5060, `compute-sanitizer` Windows host evidence, comparison against `RLGym-CUDA`, and reproducible PowerShell 5.1 commands.
 - **[Config Schema (`docs/CONFIG_SCHEMA.md`)](docs/CONFIG_SCHEMA.md)** - `config.json` fields, clamp ranges, `metrics.jsonl` and `GLR1` replay format.
-- **[Linux Multi-GPU Deploy (`docs/DEPLOY_LINUX_MULTIGPU.md`)](docs/DEPLOY_LINUX_MULTIGPU.md)** - Ubuntu, 2x RTX 4000 Ada, NCCL, supervisor.
+- **[Linux Multi-GPU Deploy (`docs/DEPLOY_LINUX_MULTIGPU.md`)](docs/DEPLOY_LINUX_MULTIGPU.md)** - Ubuntu, RTX 4000 Ada / L40S, LibTorch CUDA 13.4, NCCL, supervisor, and `tools/setup_linux_server.sh`.
 - **[Environment & Toolchain Audit (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)** — Verified MSVC/CUDA/CMake/Ninja/RTX 5060 versions, standalone `2.16.0+cu134` LibTorch setup, `RLGym-CUDA\.venv` CUDA 12.8 ABI incompatibility analysis, CMake target isolation, and `RocketSim-CUDA` consumption details.
 - **[Architecture & Symbol Mapping (`docs/ARCHITECTURE_MAPPING.md`)](docs/ARCHITECTURE_MAPPING.md)** — Symbol-verified 1:1 mapping from `GigaLearn-Original` (`GGL` and `RLGC`) to `RocketSim-CUDA` SoA pointers (`SimContext`, `BallStateSoA`, `CarStateSoA`, `ArenaStateSoA`, `CarControlsSoA`, `GameEventTracker*`) and `RLGym-CUDA` GPU lessons.
 - **[Architecture Decision Records (`docs/DECISIONS.md`)](docs/DECISIONS.md)** — ADRs (`ADR-001` through `ADR-007`) covering the C++20/CUDA/LibTorch stack, `RocketSim-CUDA` integration, caller-owned `cudaStream_t`, monolithic CUDA Graph capture, mixed-precision `bf16`/`fp16`, and native `RocketSimVis` + `PolicyVersionManager`.

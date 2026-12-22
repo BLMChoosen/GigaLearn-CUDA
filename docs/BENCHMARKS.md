@@ -1,6 +1,6 @@
 # GigaLearn-CUDA Benchmarks
 
-This document records reproducible GPU rollout (`gigalearn_cuda_bench`) and pure-GPU PPO training (`gigalearn_cuda_train`) benchmarks for **`GigaLearn-CUDA v1.0.0`** on Windows x64, covering Phase 1/2 baselines, final Phase 3 (`v1.0.0`) results (Monolithic CUDA Graph, Mixed Precision `bf16`/`fp16`, and GPU Self-Play + ELO), `compute-sanitizer` Windows host verification, and final comparisons against `RLGym-CUDA` on the same RTX 5060 GPU.
+This document records reproducible GPU rollout (`gigalearn_cuda_bench`) and pure-GPU PPO training (`gigalearn_cuda_train`) benchmarks for **`GigaLearn-CUDA v1.1.0`** on Windows x64, covering Phase 1/2 baselines, final Phase 3 (`v1.0.0`) results (Monolithic CUDA Graph, Mixed Precision `bf16`/`fp16`, and GPU Self-Play + ELO), Phase 4 (`v1.1.0`) curriculum validation, `compute-sanitizer` Windows host verification, and final comparisons against `RLGym-CUDA` on the same RTX 5060 GPU.
 
 ---
 
