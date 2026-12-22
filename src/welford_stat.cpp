@@ -195,9 +195,11 @@ WelfordStat::WelfordStat(torch::Device device)
     : device_(normalize_cuda_device(device))
 {
     c10::cuda::CUDAGuard device_guard(device_.index());
-    const auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device_);
-    d_mean_ = torch::zeros({1}, opts);
-    d_m2_ = torch::zeros({1}, opts);
+    const auto f64_opts = torch::TensorOptions().dtype(torch::kFloat64).device(device_);
+    const auto i64_opts = torch::TensorOptions().dtype(torch::kInt64).device(device_);
+    d_mean_ = torch::zeros({1}, f64_opts);
+    d_m2_ = torch::zeros({1}, f64_opts);
+    d_count_ = torch::zeros({1}, i64_opts);
 }
 
 void WelfordStat::update_async(const torch::Tensor& samples, cudaStream_t stream) {
@@ -215,6 +217,7 @@ void WelfordStat::update_async(const torch::Tensor& samples, cudaStream_t stream
     const int64_t n = contig.numel();
     const cudaStream_t s = resolve_stream(device_, stream);
 
+    sync_count(s);
     c10::cuda::CUDAGuard device_guard(device_.index());
     launch_scalar_welford_update(
         contig.data_ptr<float>(),
@@ -224,6 +227,33 @@ void WelfordStat::update_async(const torch::Tensor& samples, cudaStream_t stream
         d_m2_.data_ptr<double>(),
         s);
     count_ += n;
+    launch_add_i64(d_count_.data_ptr<int64_t>(), n, s);
+}
+
+void WelfordStat::update_devcount_async(const torch::Tensor& samples, cudaStream_t stream) {
+    if (!samples.defined() || !samples.is_cuda() || samples.device() != device_) {
+        throw std::invalid_argument("WelfordStat::update_devcount_async: samples must be on WelfordStat CUDA device");
+    }
+    if (samples.scalar_type() != torch::kFloat32) {
+        throw std::invalid_argument("WelfordStat::update_devcount_async: samples must be float32");
+    }
+    if (samples.numel() == 0) {
+        return;
+    }
+
+    const torch::Tensor contig = samples.contiguous();
+    const int64_t n = contig.numel();
+    const cudaStream_t s = resolve_stream(device_, stream);
+
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    launch_scalar_welford_update_devcount(
+        contig.data_ptr<float>(),
+        n,
+        d_count_.data_ptr<int64_t>(),
+        d_mean_.data_ptr<double>(),
+        d_m2_.data_ptr<double>(),
+        s);
+    devcount_dirty_ = true;
 }
 
 void WelfordStat::reset(cudaStream_t stream) {
@@ -231,10 +261,42 @@ void WelfordStat::reset(cudaStream_t stream) {
     c10::cuda::CUDAGuard device_guard(device_.index());
     GIGALEARN_CUDA_CHECK(cudaMemsetAsync(d_mean_.data_ptr<double>(), 0, sizeof(double), s));
     GIGALEARN_CUDA_CHECK(cudaMemsetAsync(d_m2_.data_ptr<double>(), 0, sizeof(double), s));
+    GIGALEARN_CUDA_CHECK(cudaMemsetAsync(d_count_.data_ptr<int64_t>(), 0, sizeof(int64_t), s));
     count_ = 0;
+    devcount_dirty_ = false;
+}
+
+void WelfordStat::sync_count(cudaStream_t stream, bool force) const {
+    if (!force && !devcount_dirty_) {
+        return;
+    }
+    const cudaStream_t s = resolve_stream(device_, stream);
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    int64_t host_count = 0;
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        &host_count, d_count_.data_ptr<int64_t>(), sizeof(int64_t), cudaMemcpyDeviceToHost, s));
+    GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(s));
+    count_ = host_count;
+    devcount_dirty_ = false;
+}
+
+void WelfordStat::sync_devcount_from_host(cudaStream_t stream) {
+    const cudaStream_t s = resolve_stream(device_, stream);
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    const int64_t host_count = count_;
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        d_count_.data_ptr<int64_t>(), &host_count, sizeof(int64_t), cudaMemcpyHostToDevice, s));
+    GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(s));
+    devcount_dirty_ = false;
+}
+
+int64_t WelfordStat::count_sync(cudaStream_t stream, bool force) const {
+    sync_count(stream, force);
+    return count_;
 }
 
 double WelfordStat::mean_value_sync(cudaStream_t stream) const {
+    sync_count(stream);
     if (count_ < 2) {
         return 0.0;
     }
@@ -248,6 +310,7 @@ double WelfordStat::mean_value_sync(cudaStream_t stream) const {
 }
 
 float WelfordStat::std_value_sync(cudaStream_t stream) const {
+    sync_count(stream);
     if (count_ < 2) {
         return 1.0f;
     }
@@ -274,6 +337,7 @@ torch::Tensor WelfordStat::std_tensor(cudaStream_t stream) const {
 }
 
 std::string WelfordStat::to_json(cudaStream_t stream) const {
+    sync_count(stream);
     const cudaStream_t s = resolve_stream(device_, stream);
     c10::cuda::CUDAGuard device_guard(device_.index());
     double host_mean = 0.0;
@@ -337,8 +401,11 @@ void WelfordStat::from_json(const std::string& json_str, cudaStream_t stream) {
         d_mean_.data_ptr<double>(), &loaded_mean, sizeof(double), cudaMemcpyHostToDevice, s));
     GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
         d_m2_.data_ptr<double>(), &loaded_m2, sizeof(double), cudaMemcpyHostToDevice, s));
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        d_count_.data_ptr<int64_t>(), &loaded_count, sizeof(int64_t), cudaMemcpyHostToDevice, s));
     GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(s));
     count_ = loaded_count;
+    devcount_dirty_ = false;
 }
 
 void WelfordStat::save(const std::filesystem::path& path, cudaStream_t stream) const {
@@ -370,9 +437,11 @@ BatchedWelfordStat::BatchedWelfordStat(int64_t dim, torch::Device device)
         throw std::invalid_argument("BatchedWelfordStat requires dim > 0");
     }
     c10::cuda::CUDAGuard device_guard(device_.index());
-    const auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device_);
-    d_mean_ = torch::zeros({dim_}, opts);
-    d_m2_ = torch::zeros({dim_}, opts);
+    const auto f64_opts = torch::TensorOptions().dtype(torch::kFloat64).device(device_);
+    const auto i64_opts = torch::TensorOptions().dtype(torch::kInt64).device(device_);
+    d_mean_ = torch::zeros({dim_}, f64_opts);
+    d_m2_ = torch::zeros({dim_}, f64_opts);
+    d_count_ = torch::zeros({1}, i64_opts);
 }
 
 void BatchedWelfordStat::update_async(const torch::Tensor& obs_batch, cudaStream_t stream) {
@@ -395,6 +464,7 @@ void BatchedWelfordStat::update_async(const torch::Tensor& obs_batch, cudaStream
     const int64_t num_rows = contig.numel() / dim_;
     const cudaStream_t s = resolve_stream(device_, stream);
 
+    sync_count(s);
     c10::cuda::CUDAGuard device_guard(device_.index());
     launch_batched_welford_update(
         contig.data_ptr<float>(),
@@ -405,6 +475,39 @@ void BatchedWelfordStat::update_async(const torch::Tensor& obs_batch, cudaStream
         d_m2_.data_ptr<double>(),
         s);
     count_ += num_rows;
+    launch_add_i64(d_count_.data_ptr<int64_t>(), num_rows, s);
+}
+
+void BatchedWelfordStat::update_devcount_async(const torch::Tensor& obs_batch, cudaStream_t stream) {
+    if (!obs_batch.defined() || !obs_batch.is_cuda() || obs_batch.device() != device_) {
+        throw std::invalid_argument(
+            "BatchedWelfordStat::update_devcount_async: obs_batch must reside on BatchedWelfordStat CUDA device");
+    }
+    if (obs_batch.scalar_type() != torch::kFloat32) {
+        throw std::invalid_argument("BatchedWelfordStat::update_devcount_async: obs_batch must be float32");
+    }
+    if (obs_batch.dim() < 1 || obs_batch.size(-1) != dim_) {
+        throw std::invalid_argument(
+            "BatchedWelfordStat::update_devcount_async: obs_batch last dimension must match dim");
+    }
+    if (obs_batch.numel() == 0) {
+        return;
+    }
+
+    const torch::Tensor contig = obs_batch.contiguous();
+    const int64_t num_rows = contig.numel() / dim_;
+    const cudaStream_t s = resolve_stream(device_, stream);
+
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    launch_batched_welford_update_devcount(
+        contig.data_ptr<float>(),
+        num_rows,
+        dim_,
+        d_count_.data_ptr<int64_t>(),
+        d_mean_.data_ptr<double>(),
+        d_m2_.data_ptr<double>(),
+        s);
+    devcount_dirty_ = true;
 }
 
 void BatchedWelfordStat::normalize_async(
@@ -445,6 +548,7 @@ void BatchedWelfordStat::normalize_async(
     const int64_t num_rows = contig_in.numel() / dim_;
     const cudaStream_t s = resolve_stream(device_, stream);
 
+    sync_count(s);
     c10::cuda::CUDAGuard device_guard(device_.index());
     launch_batched_welford_normalize(
         contig_in.data_ptr<float>(),
@@ -459,16 +563,100 @@ void BatchedWelfordStat::normalize_async(
         s);
 }
 
+void BatchedWelfordStat::normalize_devcount_async(
+    const torch::Tensor& obs_in,
+    torch::Tensor& obs_out,
+    float min_std,
+    float max_mean_range,
+    cudaStream_t stream) const
+{
+    if (!obs_in.defined() || !obs_in.is_cuda() || obs_in.device() != device_) {
+        throw std::invalid_argument(
+            "BatchedWelfordStat::normalize_devcount_async: obs_in must reside on BatchedWelfordStat CUDA device");
+    }
+    if (obs_in.scalar_type() != torch::kFloat32) {
+        throw std::invalid_argument("BatchedWelfordStat::normalize_devcount_async: obs_in must be float32");
+    }
+    if (obs_in.dim() < 1 || obs_in.size(-1) != dim_) {
+        throw std::invalid_argument(
+            "BatchedWelfordStat::normalize_devcount_async: obs_in last dimension must match dim");
+    }
+    if (!obs_out.defined()) {
+        obs_out = torch::empty_like(obs_in);
+    } else if (!obs_out.is_cuda() || obs_out.device() != device_ ||
+               obs_out.scalar_type() != torch::kFloat32 ||
+               obs_out.sizes() != obs_in.sizes() || !obs_out.is_contiguous()) {
+        throw std::invalid_argument(
+            "BatchedWelfordStat::normalize_devcount_async: obs_out must be contiguous float32 matching obs_in");
+    }
+    if (min_std <= 0.0f || max_mean_range < 0.0f) {
+        throw std::invalid_argument(
+            "BatchedWelfordStat::normalize_devcount_async: require min_std > 0 and max_mean_range >= 0");
+    }
+    if (obs_in.numel() == 0) {
+        return;
+    }
+
+    const torch::Tensor contig_in = obs_in.contiguous();
+    const int64_t num_rows = contig_in.numel() / dim_;
+    const cudaStream_t s = resolve_stream(device_, stream);
+
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    launch_batched_welford_normalize_devcount(
+        contig_in.data_ptr<float>(),
+        obs_out.data_ptr<float>(),
+        num_rows,
+        dim_,
+        d_count_.data_ptr<int64_t>(),
+        d_mean_.data_ptr<double>(),
+        d_m2_.data_ptr<double>(),
+        min_std,
+        max_mean_range,
+        s);
+}
+
 void BatchedWelfordStat::reset(cudaStream_t stream) {
     const cudaStream_t s = resolve_stream(device_, stream);
     c10::cuda::CUDAGuard device_guard(device_.index());
     const size_t bytes = static_cast<size_t>(dim_) * sizeof(double);
     GIGALEARN_CUDA_CHECK(cudaMemsetAsync(d_mean_.data_ptr<double>(), 0, bytes, s));
     GIGALEARN_CUDA_CHECK(cudaMemsetAsync(d_m2_.data_ptr<double>(), 0, bytes, s));
+    GIGALEARN_CUDA_CHECK(cudaMemsetAsync(d_count_.data_ptr<int64_t>(), 0, sizeof(int64_t), s));
     count_ = 0;
+    devcount_dirty_ = false;
+}
+
+void BatchedWelfordStat::sync_count(cudaStream_t stream, bool force) const {
+    if (!force && !devcount_dirty_) {
+        return;
+    }
+    const cudaStream_t s = resolve_stream(device_, stream);
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    int64_t host_count = 0;
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        &host_count, d_count_.data_ptr<int64_t>(), sizeof(int64_t), cudaMemcpyDeviceToHost, s));
+    GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(s));
+    count_ = host_count;
+    devcount_dirty_ = false;
+}
+
+void BatchedWelfordStat::sync_devcount_from_host(cudaStream_t stream) {
+    const cudaStream_t s = resolve_stream(device_, stream);
+    c10::cuda::CUDAGuard device_guard(device_.index());
+    const int64_t host_count = count_;
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        d_count_.data_ptr<int64_t>(), &host_count, sizeof(int64_t), cudaMemcpyHostToDevice, s));
+    GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(s));
+    devcount_dirty_ = false;
+}
+
+int64_t BatchedWelfordStat::count_sync(cudaStream_t stream, bool force) const {
+    sync_count(stream, force);
+    return count_;
 }
 
 std::vector<double> BatchedWelfordStat::mean_values_sync(cudaStream_t stream) const {
+    sync_count(stream);
     if (count_ < 2) {
         return std::vector<double>(static_cast<size_t>(dim_), 0.0);
     }
@@ -486,6 +674,7 @@ std::vector<double> BatchedWelfordStat::mean_values_sync(cudaStream_t stream) co
 }
 
 std::vector<double> BatchedWelfordStat::std_values_sync(cudaStream_t stream) const {
+    sync_count(stream);
     if (count_ < 2) {
         return std::vector<double>(static_cast<size_t>(dim_), 1.0);
     }
@@ -510,6 +699,7 @@ std::vector<double> BatchedWelfordStat::std_values_sync(cudaStream_t stream) con
 }
 
 std::string BatchedWelfordStat::to_json(cudaStream_t stream) const {
+    sync_count(stream);
     const cudaStream_t s = resolve_stream(device_, stream);
     c10::cuda::CUDAGuard device_guard(device_.index());
     std::vector<double> host_mean(static_cast<size_t>(dim_), 0.0);
@@ -589,8 +779,11 @@ void BatchedWelfordStat::from_json(const std::string& json_str, cudaStream_t str
         d_mean_.data_ptr<double>(), loaded_means.data(), bytes, cudaMemcpyHostToDevice, s));
     GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
         d_m2_.data_ptr<double>(), loaded_vars.data(), bytes, cudaMemcpyHostToDevice, s));
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        d_count_.data_ptr<int64_t>(), &loaded_count, sizeof(int64_t), cudaMemcpyHostToDevice, s));
     GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(s));
     count_ = loaded_count;
+    devcount_dirty_ = false;
 }
 
 void BatchedWelfordStat::save(const std::filesystem::path& path, cudaStream_t stream) const {

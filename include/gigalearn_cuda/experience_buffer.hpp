@@ -26,6 +26,8 @@ public:
         torch::Device device = torch::Device(torch::kCUDA, 0),
         bool allocate_raw_returns = false);
 
+    void set_active_batch_agents(int64_t active_batch_agents);
+
     void set_step(
         int64_t t,
         const torch::Tensor& obs,
@@ -48,10 +50,15 @@ public:
     [[nodiscard]] int64_t rollout_steps() const noexcept { return rollout_steps_; }
     [[nodiscard]] int64_t num_envs() const noexcept { return num_envs_; }
     [[nodiscard]] int64_t cars_per_env() const noexcept { return cars_per_env_; }
-    [[nodiscard]] int64_t batch_agents() const noexcept { return batch_agents_; }
+    // Active batch size (<= max_batch_agents()); defaults to max_batch_agents(),
+    // and shrinks to B/2 during self-play without reallocating backing VRAM.
+    [[nodiscard]] int64_t batch_agents() const noexcept { return active_batch_agents_; }
+    [[nodiscard]] int64_t max_batch_agents() const noexcept { return batch_agents_; }
     [[nodiscard]] int64_t obs_dim() const noexcept { return obs_dim_; }
     [[nodiscard]] int64_t num_actions() const noexcept { return num_actions_; }
-    [[nodiscard]] int64_t total_samples() const noexcept { return total_samples_; }
+    // Active sample count (rollout_steps_ * active_batch_agents_).
+    [[nodiscard]] int64_t total_samples() const noexcept { return active_total_samples_; }
+    [[nodiscard]] int64_t max_total_samples() const noexcept { return total_samples_; }
     [[nodiscard]] torch::Device device() const noexcept { return device_; }
 
     [[nodiscard]] torch::Tensor& obs() noexcept { return obs_; }
@@ -80,34 +87,53 @@ public:
     [[nodiscard]] const torch::Tensor& raw_returns() const noexcept { return raw_returns_; }
 
     [[nodiscard]] torch::Tensor flat_obs() const {
-        return obs_.reshape({total_samples_, obs_dim_});
+        return obs_.reshape({active_total_samples_, obs_dim_});
     }
     [[nodiscard]] torch::Tensor flat_action_masks() const {
-        return action_masks_.reshape({total_samples_, num_actions_});
+        return action_masks_.reshape({active_total_samples_, num_actions_});
     }
     [[nodiscard]] torch::Tensor flat_actions() const {
-        return actions_.reshape({total_samples_});
+        return actions_.reshape({active_total_samples_});
     }
     [[nodiscard]] torch::Tensor flat_log_probs() const {
-        return log_probs_.reshape({total_samples_});
+        return log_probs_.reshape({active_total_samples_});
     }
     [[nodiscard]] torch::Tensor flat_advantages() const {
-        return advantages_.reshape({total_samples_});
+        return advantages_.reshape({active_total_samples_});
     }
     [[nodiscard]] torch::Tensor flat_returns() const {
-        return returns_.reshape({total_samples_});
+        return returns_.reshape({active_total_samples_});
     }
 
 private:
+    void refresh_views();
+
     int64_t rollout_steps_ = 0;
     int64_t num_envs_ = 0;
     int64_t cars_per_env_ = 0;
     int64_t batch_agents_ = 0;
+    int64_t active_batch_agents_ = 0;
     int64_t obs_dim_ = 0;
     int64_t num_actions_ = 0;
     int64_t total_samples_ = 0;
+    int64_t active_total_samples_ = 0;
     torch::Device device_;
 
+    // Backing VRAM allocations for maximum batch [T, batch_agents_, ...].
+    torch::Tensor obs_storage_;
+    torch::Tensor action_masks_storage_;
+    torch::Tensor actions_storage_;
+    torch::Tensor log_probs_storage_;
+    torch::Tensor rewards_storage_;
+    torch::Tensor values_storage_;
+    torch::Tensor trunc_values_storage_;
+    torch::Tensor terminated_storage_;
+    torch::Tensor truncated_storage_;
+    torch::Tensor advantages_storage_;
+    torch::Tensor returns_storage_;
+    torch::Tensor raw_returns_storage_;
+
+    // Contiguous views [T, active_batch_agents_, ...] into *_storage_ (no reallocation).
     torch::Tensor obs_;
     torch::Tensor action_masks_;
     torch::Tensor actions_;
