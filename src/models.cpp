@@ -1,8 +1,11 @@
 #include "gigalearn_cuda/models.hpp"
+#include "gigalearn_cuda/common.cuh"
 
 #include <ATen/autocast_mode.h>
 #include <ATen/ops/_amp_foreach_non_finite_check_and_unscale.h>
 #include <ATen/ops/_amp_update_scale.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
 #include <torch/nn/init.h>
 #include <torch/nn/modules/activation.h>
 #include <torch/nn/modules/linear.h>
@@ -115,7 +118,7 @@ std::string format_shapes(const std::vector<std::vector<int64_t>>& shapes) {
 Model::Model(std::string name, ModelConfig config, torch::Device device)
     : name_(std::move(name))
     , config_(std::move(config))
-    , device_(device)
+    , device_(device.is_cuda() ? normalize_cuda_device(device) : device)
     , seq_(torch::nn::Sequential())
 {
     if (name_.empty()) {
@@ -123,6 +126,11 @@ Model::Model(std::string name, ModelConfig config, torch::Device device)
     }
     if (!config_.is_valid()) {
         throw std::invalid_argument("Invalid ModelConfig for model '" + name_ + "'");
+    }
+
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
     }
 
     int64_t last_size = config_.num_inputs;
@@ -201,6 +209,10 @@ std::filesystem::path Model::get_optim_path(const std::filesystem::path& folder)
 }
 
 void Model::save(const std::filesystem::path& folder, bool save_optim) const {
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     std::filesystem::create_directories(folder);
 
     const std::filesystem::path model_path = get_model_path(folder);
@@ -218,6 +230,10 @@ void Model::load(
     bool allow_missing,
     bool load_optim)
 {
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     const std::filesystem::path model_path = get_model_path(folder);
     if (!std::filesystem::exists(model_path)) {
         if (allow_missing) {
@@ -441,6 +457,18 @@ torch::Tensor masked_entropy(
     return ent;
 }
 
+torch::Device normalize_cuda_device(torch::Device device) {
+    if (!device.is_cuda()) {
+        throw std::invalid_argument("normalize_cuda_device requires a CUDA device");
+    }
+    if (!device.has_index()) {
+        int current = 0;
+        GIGALEARN_CUDA_CHECK(cudaGetDevice(&current));
+        return torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(current));
+    }
+    return device;
+}
+
 AmpMode parse_amp_mode(const std::string& mode) {
     const std::string upper = to_upper_ascii(mode);
     if (upper == "NONE" || upper == "OFF" || upper == "FP32") {
@@ -513,7 +541,7 @@ CudaGradScaler::CudaGradScaler(
     double backoff_factor,
     int64_t growth_interval,
     bool enabled)
-    : device_(device)
+    : device_(device.is_cuda() ? normalize_cuda_device(device) : device)
     , enabled_(enabled)
     , growth_factor_(growth_factor)
     , backoff_factor_(backoff_factor)
@@ -536,6 +564,7 @@ CudaGradScaler::CudaGradScaler(
         if (!device_.is_cuda()) {
             throw std::invalid_argument("CudaGradScaler: enabled scaler requires a CUDA device");
         }
+        c10::cuda::CUDAGuard cuda_guard(device_.index());
         const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device_);
         const auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(device_);
         scale_ = torch::full({}, init_scale, f32_opts);
@@ -548,6 +577,7 @@ float CudaGradScaler::current_scale() const {
     if (!enabled_ || !scale_.defined()) {
         return 1.0f;
     }
+    c10::cuda::CUDAGuard cuda_guard(device_.index());
     return scale_.item<float>();
 }
 
@@ -563,6 +593,7 @@ bool CudaGradScaler::unscale_and_check(const std::vector<torch::Tensor>& params)
         return true;
     }
     torch::NoGradGuard no_grad;
+    c10::cuda::CUDAGuard cuda_guard(device_.index());
 
     std::vector<torch::Tensor> grads;
     grads.reserve(params.size());
@@ -589,6 +620,7 @@ void CudaGradScaler::update() {
         return;
     }
     torch::NoGradGuard no_grad;
+    c10::cuda::CUDAGuard cuda_guard(device_.index());
     at::_amp_update_scale_(
         scale_,
         growth_tracker_,

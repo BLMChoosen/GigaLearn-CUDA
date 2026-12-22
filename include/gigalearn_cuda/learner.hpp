@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gigalearn_cuda/config.hpp"
+#include "gigalearn_cuda/distributed.hpp"
 #include "gigalearn_cuda/env_set.cuh"
 #include "gigalearn_cuda/experience_buffer.hpp"
 #include "gigalearn_cuda/policy_version_manager.hpp"
@@ -20,6 +22,9 @@ struct LearnerConfig {
     PPOLearnerConfig ppo{};
     std::string mode = "1v1";
     int64_t total_steps = 2'000'000;
+    int device_id = 0;
+    uint64_t shared_seed = 42ULL;
+    DistributedConfig distributed_config{};
     bool normalize_obs = false;
     float min_obs_std = 0.1f;
     float max_obs_mean_range = 3.0f;
@@ -32,6 +37,12 @@ struct LearnerConfig {
     double render_fps = 15.0;
     std::filesystem::path save_path{};
     std::filesystem::path resume_path{};
+    std::filesystem::path config_path{};
+    std::filesystem::path metrics_path{};
+    uint64_t save_interval_updates = 50;
+    bool force_state_setter_mode = false;
+    bool config_applied_on_init = false;
+    int64_t initial_config_version = 1;
     int64_t log_interval_updates = 1;
 };
 
@@ -49,10 +60,13 @@ struct TrainSummary {
     float entropy = 0.0f;
     float approx_kl = 0.0f;
     float clip_fraction = 0.0f;
+    float explained_variance = 0.0f;
     double vram_allocated_mb = 0.0;
     double vram_driver_used_mb = 0.0;
     float amp_scale = 1.0f;
     int64_t amp_overflow_skips = 0;
+    int64_t nan_count = 0;
+    int64_t active_config_version = 1;
     float elo_rating = 1000.0f;
     float win_rate = -1.0f;
     bool has_elo = false;
@@ -72,8 +86,10 @@ public:
 
     void save_checkpoint(const std::filesystem::path& folder) const;
     void load_checkpoint(const std::filesystem::path& folder);
+    void rollback_to_checkpoint(const std::filesystem::path& folder);
 
     [[nodiscard]] const LearnerConfig& config() const noexcept { return config_; }
+    [[nodiscard]] const DistributedContext& distributed() const noexcept { return distributed_; }
     [[nodiscard]] GpuEnvSet& env_set() noexcept { return *env_set_; }
     [[nodiscard]] const GpuEnvSet& env_set() const noexcept { return *env_set_; }
     [[nodiscard]] PPOLearner& ppo() noexcept { return *ppo_; }
@@ -89,12 +105,18 @@ public:
     [[nodiscard]] int64_t env_steps() const noexcept { return env_steps_; }
     [[nodiscard]] int64_t total_touches() const noexcept { return total_touches_; }
     [[nodiscard]] int64_t total_goals() const noexcept { return total_goals_; }
+    [[nodiscard]] int64_t active_config_version() const noexcept { return active_config_version_; }
 
 private:
+    void apply_dynamic_config_runtime(const DynamicConfig& dyn, bool update_env_set);
+    void poll_and_apply_dynamic_updates(cudaStream_t stream);
+
     LearnerConfig config_{};
 
     // ADR-003 strict RAII order: env_set_ declared FIRST -> destroyed LAST.
+    // distributed_ is declared after env_set_ so NCCL comm is destroyed before stream_.
     std::unique_ptr<GpuEnvSet> env_set_;
+    DistributedContext distributed_;
     std::unique_ptr<TorchEnvView> env_view_;
     std::unique_ptr<ExperienceBuffer> buffer_;
     std::unique_ptr<WelfordStat> return_stat_;
@@ -104,11 +126,19 @@ private:
     std::unique_ptr<PolicyVersionManager> policy_version_manager_;
     std::unique_ptr<RocketSimVisSender> vis_sender_;
 
+    DynamicConfig active_dynamic_cfg_{};
+    DynamicStructuralMetadata active_structural_{};
+    int64_t active_config_version_ = 1;
+    std::string config_last_contents_{};
+    int64_t last_rollback_request_id_ = 0;
+
     int64_t current_update_ = 0;
     int64_t global_steps_ = 0;
     int64_t env_steps_ = 0;
     int64_t total_touches_ = 0;
     int64_t total_goals_ = 0;
+    double best_elo_ = -1e30;
+    bool has_saved_best_ = false;
 };
 
 } // namespace gigalearn_cuda

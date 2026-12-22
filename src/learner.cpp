@@ -11,18 +11,22 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -402,14 +406,164 @@ std::string format_int_array(const std::vector<int64_t>& vals) {
     return oss.str();
 }
 
+LearnerConfig normalize_learner_config(LearnerConfig cfg) {
+    if (cfg.device_id == 0 && cfg.env_config.device_id != 0) {
+        cfg.device_id = cfg.env_config.device_id;
+    }
+    if (cfg.distributed_config.world_size > 1) {
+        if (cfg.distributed_config.local_rank != 0 && cfg.device_id == 0) {
+            cfg.device_id = cfg.distributed_config.local_rank;
+        } else if (cfg.device_id != 0 && cfg.distributed_config.local_rank == 0) {
+            cfg.distributed_config.local_rank = cfg.device_id;
+        }
+        if (cfg.distributed_config.nccl_id_file.empty() && !cfg.save_path.empty()) {
+            cfg.distributed_config.nccl_id_file = cfg.save_path / "nccl_unique_id.bin";
+        }
+    }
+    cfg.env_config.device_id = cfg.device_id;
+
+    if (cfg.shared_seed == 42ULL && cfg.env_config.seed != 42ULL && cfg.distributed_config.rank == 0) {
+        cfg.shared_seed = cfg.env_config.seed;
+    }
+    return cfg;
+}
+
+DynamicConfig dynamic_config_from_learner_config(const LearnerConfig& cfg) {
+    DynamicConfig dyn{};
+    dyn.version = cfg.initial_config_version;
+
+    const auto& mw = cfg.env_config.mutator_weights;
+    dyn.mutator_weights.kickoff = mw.weights[0];
+    dyn.mutator_weights.fuzzed_kickoff = mw.weights[1];
+    dyn.mutator_weights.random = mw.weights[2];
+    dyn.mutator_weights.shot_striker = mw.weights[3];
+    dyn.mutator_weights.save_defense = mw.weights[4];
+    dyn.mutator_weights.aerial = mw.weights[5];
+    dyn.mutator_weights.air_dribble = mw.weights[6];
+    dyn.mutator_weights.double_tap = mw.weights[7];
+    dyn.mutator_weights.wall_play = mw.weights[8];
+    dyn.mutator_weights.replay = mw.weights[9];
+
+    const auto& rbw = cfg.env_config.replay_bucket_weights;
+    dyn.replay_bucket_weights.ground = rbw.weights[0];
+    dyn.replay_bucket_weights.aerial = rbw.weights[1];
+    dyn.replay_bucket_weights.wall = rbw.weights[2];
+    dyn.replay_bucket_weights.save = rbw.weights[3];
+    dyn.replay_bucket_weights.pre_goal = rbw.weights[4];
+
+    const auto& rc = cfg.env_config.reward_config;
+    dyn.reward_weights.goal = rc.goal.weight;
+    dyn.reward_weights.concede_scale = rc.goal.concede_scale;
+    dyn.reward_weights.touch = rc.touch.weight;
+    dyn.reward_weights.shot = rc.event.shot_w;
+    dyn.reward_weights.save = rc.event.save_w;
+    dyn.reward_weights.assist = rc.event.assist_w;
+    dyn.reward_weights.velocity_ball_to_goal = rc.velocity_ball_to_goal.weight;
+    dyn.reward_weights.velocity_player_to_ball = rc.velocity_player_to_ball.weight;
+    dyn.reward_weights.align_ball_goal = rc.align_ball_goal.weight;
+    dyn.reward_weights.air_touch = rc.air_touch.weight;
+    dyn.reward_weights.air_dribble = rc.air_dribble.weight;
+    dyn.reward_weights.ball_speed = rc.ball_speed.weight;
+    dyn.reward_weights.boost_pickup = rc.boost_pickup.weight;
+    dyn.reward_weights.save_boost = rc.save_boost.weight;
+    dyn.reward_weights.demo = rc.demo.weight;
+    dyn.reward_weights.demoed_scale = rc.demo.demoed_scale;
+    dyn.reward_weights.zero_sum = rc.touch.zero_sum.enabled;
+    dyn.reward_weights.team_spirit = rc.touch.zero_sum.team_spirit;
+    dyn.reward_weights.opponent_scale = rc.touch.zero_sum.opponent_scale;
+
+    dyn.ppo.lr = cfg.ppo.policy_lr;
+    dyn.ppo.ent_coef = cfg.ppo.ent_coef;
+    dyn.ppo.gamma = cfg.ppo.gamma;
+    dyn.ppo.gae_lambda = cfg.ppo.gae_lambda;
+    dyn.ppo.clip_range = cfg.ppo.clip_coef;
+    dyn.ppo.epochs = cfg.ppo.epochs;
+    dyn.ppo.minibatch_size = cfg.ppo.minibatch_size;
+    dyn.ppo.vf_coef = cfg.ppo.vf_coef;
+    dyn.ppo.max_grad_norm = cfg.ppo.max_grad_norm;
+
+    dyn.self_play.chance = cfg.policy_versions.train_against_old_chance;
+    dyn.self_play.snapshot_interval = cfg.policy_versions.steps_per_version;
+    dyn.self_play.timeout_seconds = cfg.env_config.terminal_config.use_timeout
+        ? cfg.env_config.terminal_config.timeout_seconds
+        : 300.0f;
+    dyn.self_play.no_touch_timeout = cfg.env_config.terminal_config.use_no_touch
+        ? cfg.env_config.terminal_config.no_touch_max_time
+        : 0.0f;
+
+    return dyn;
+}
+
+std::string utc_iso8601_now() {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc_tm{};
+#if defined(_WIN32)
+    gmtime_s(&utc_tm, &now);
+#else
+    gmtime_r(&now, &utc_tm);
+#endif
+    std::array<char, 32> buf{};
+    const size_t n = std::strftime(buf.data(), buf.size(), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+    return std::string(buf.data(), n);
+}
+
+bool read_file_text_if_exists(const std::filesystem::path& path, std::string& out_text) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) {
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    if (ifs.bad()) {
+        return false;
+    }
+    out_text = oss.str();
+    return true;
+}
+
+bool is_safe_single_subdir(std::string_view name) {
+    if (name.empty() || name == "." || name == "..") {
+        return false;
+    }
+    for (char ch : name) {
+        if (ch == '/' || ch == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+void write_json_number_or_null(std::ostream& os, double v) {
+    if (std::isfinite(v)) {
+        os << v;
+    } else {
+        os << "null";
+    }
+}
+
 } // namespace
 
 Learner::Learner(LearnerConfig config)
-    : config_(std::move(config))
+    : config_(normalize_learner_config(std::move(config)))
+    , distributed_(config_.distributed_config)
 {
     if (!torch::cuda::is_available()) {
         throw std::runtime_error("Learner: CUDA GPU is required for GigaLearn-CUDA training");
     }
+
+    int device_count = 0;
+    GIGALEARN_CUDA_CHECK(cudaGetDeviceCount(&device_count));
+    if (config_.device_id < 0 || config_.device_id >= device_count) {
+        throw std::invalid_argument(
+            "Learner: device_id=" + std::to_string(config_.device_id) +
+            " out of range for device_count=" + std::to_string(device_count));
+    }
+    c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(config_.device_id));
+
     if (config_.total_steps <= 0) {
         throw std::invalid_argument("Learner: total_steps must be > 0");
     }
@@ -433,6 +587,52 @@ Learner::Learner(LearnerConfig config)
         }
     }
 
+    const int rank = distributed_.rank();
+    const bool is_rank0 = (rank == 0);
+
+    config_.env_config.seed =
+        config_.shared_seed + static_cast<uint64_t>(rank) * 1000ULL;
+    config_.env_config.device_id = config_.device_id;
+
+    if (!is_rank0) {
+        config_.policy_versions.save_versions = false;
+        config_.policy_versions.skill.enabled = false;
+        config_.render_env_idx = -1;
+    }
+
+    active_structural_.mode = config_.mode;
+    active_structural_.num_envs = config_.env_config.num_envs;
+    active_structural_.rollout_steps = config_.ppo.rollout_steps;
+    active_structural_.hidden_dim = config_.ppo.policy.layer_sizes.empty()
+        ? 0
+        : config_.ppo.policy.layer_sizes.front();
+    active_structural_.num_layers =
+        static_cast<int64_t>(config_.ppo.policy.layer_sizes.size());
+    active_structural_.layer_norm = config_.ppo.policy.add_layer_norm;
+
+    active_dynamic_cfg_ = dynamic_config_from_learner_config(config_);
+    active_config_version_ = config_.initial_config_version;
+
+    if (!config_.config_path.empty() && is_rank0) {
+        std::string raw_cfg;
+        if (read_file_text_if_exists(config_.config_path, raw_cfg)) {
+            config_last_contents_ = raw_cfg;
+            if (!config_.config_applied_on_init) {
+                const DynamicConfig dyn = parse_dynamic_config_json(raw_cfg);
+                for (const std::string& warn : detect_structural_mismatches(dyn, active_structural_)) {
+                    std::cerr << "[Config Warning] " << warn << '\n';
+                }
+                apply_dynamic_config_runtime(dyn, /*update_env_set=*/false);
+                if (!config_.force_state_setter_mode) {
+                    config_.env_config.state_setter_mode = StateSetterMode::WeightedCurriculum;
+                }
+            }
+        } else if (!config_.config_applied_on_init) {
+            throw std::runtime_error(
+                "Learner: config_path does not exist: " + config_.config_path.string());
+        }
+    }
+
     const bool use_policy_versions =
         config_.policy_versions.save_versions ||
         config_.policy_versions.train_against_old ||
@@ -442,7 +642,7 @@ Learner::Learner(LearnerConfig config)
         (config_.env_config.cars_per_env < 2U || (config_.env_config.cars_per_env % 2U) != 0U))
     {
         throw std::invalid_argument(
-            "Learner: self-play and ELO skill tracking require even cars_per_env >= 2 (e.g., 1v1 or 2v2)");
+            "Learner: self-play and ELO skill tracking require even cars_per_env >= 2 (1v1/2v2/3v3)");
     }
 
     if (config_.policy_versions.save_versions && config_.policy_versions.versions_dir.empty()) {
@@ -451,8 +651,8 @@ Learner::Learner(LearnerConfig config)
             : (std::filesystem::path("checkpoints") / "policy_versions");
     }
 
-    torch::manual_seed(config_.env_config.seed);
-    torch::cuda::manual_seed_all(config_.env_config.seed);
+    torch::manual_seed(config_.shared_seed);
+    torch::cuda::manual_seed_all(config_.shared_seed);
 
     // ADR-003: Construct env_set_ FIRST (so it outlives all Torch objects on destruction).
     env_set_ = std::make_unique<GpuEnvSet>(config_.env_config);
@@ -500,12 +700,36 @@ Learner::Learner(LearnerConfig config)
         }
     }
 
-    if (config_.render_env_idx >= 0) {
+    if (is_rank0 && config_.render_env_idx >= 0) {
         vis_sender_ = std::make_unique<RocketSimVisSender>(config_.render_config);
     }
 
     if (!config_.resume_path.empty()) {
         load_checkpoint(config_.resume_path);
+    }
+
+    if (distributed_.is_distributed()) {
+        if (!config_.config_path.empty() && !config_.config_applied_on_init) {
+            PackedDynamicConfig packed = pack_dynamic_config(
+                active_dynamic_cfg_,
+                /*has_config_update=*/true,
+                /*has_rollback_request=*/false,
+                /*rollback_request_id=*/0);
+            distributed_.broadcast_bytes(&packed, sizeof(packed), env_set_->stream());
+            if (!is_rank0) {
+                const DynamicConfig dyn = unpack_dynamic_config(packed);
+                apply_dynamic_config_runtime(dyn, /*update_env_set=*/true);
+                if (!config_.force_state_setter_mode) {
+                    env_set_->set_state_setter_mode(StateSetterMode::WeightedCurriculum);
+                }
+            }
+        }
+        distributed_.broadcast_models(ppo_->models(), env_set_->stream());
+        if (frozen_opponent_models_) {
+            PolicyVersionManager::copy_policy_weights(
+                ppo_->models(),
+                *frozen_opponent_models_);
+        }
     }
 }
 
@@ -521,7 +745,10 @@ Learner::~Learner() noexcept {
     buffer_.reset();
     env_view_.reset();
 
-    // 2. Drain the GpuEnvSet stream and flush CUDACachingAllocator before destroying stream_.
+    // 2. Synchronize stream and destroy NCCL communicator BEFORE destroying env_set_/stream_.
+    distributed_.shutdown(env_set_ ? env_set_->stream() : nullptr);
+
+    // 3. Drain the GpuEnvSet stream and flush CUDACachingAllocator before destroying stream_.
     if (env_set_) {
         (void)cudaStreamSynchronize(env_set_->stream());
         c10::cuda::CUDACachingAllocator::emptyCache();
@@ -599,6 +826,154 @@ void Learner::save_checkpoint(const std::filesystem::path& folder) const {
     if (!ofs.good()) {
         throw std::runtime_error(
             "Learner::save_checkpoint: failed writing " + state_path.string());
+    }
+}
+
+void Learner::apply_dynamic_config_runtime(const DynamicConfig& dyn, bool update_env_set) {
+    active_dynamic_cfg_ = dyn;
+    active_config_version_ = dyn.version;
+
+    config_.env_config.mutator_weights = to_mutator_weights(dyn);
+    config_.env_config.replay_bucket_weights = to_replay_bucket_weights(dyn);
+    apply_dynamic_config(dyn, config_.env_config.reward_config, config_.env_config.terminal_config);
+
+    if (update_env_set && env_set_) {
+        env_set_->set_mutator_weights(config_.env_config.mutator_weights);
+        env_set_->set_replay_bucket_weights(config_.env_config.replay_bucket_weights);
+        env_set_->set_reward_config(config_.env_config.reward_config);
+        env_set_->set_terminal_config(config_.env_config.terminal_config);
+    }
+
+    config_.ppo.policy_lr = dyn.ppo.lr;
+    config_.ppo.critic_lr = dyn.ppo.lr;
+    config_.ppo.ent_coef = dyn.ppo.ent_coef;
+    config_.ppo.gamma = dyn.ppo.gamma;
+    config_.ppo.gae_lambda = dyn.ppo.gae_lambda;
+    config_.ppo.clip_coef = dyn.ppo.clip_range;
+    config_.ppo.epochs = dyn.ppo.epochs;
+    config_.ppo.minibatch_size = dyn.ppo.minibatch_size;
+    config_.ppo.vf_coef = dyn.ppo.vf_coef;
+    config_.ppo.max_grad_norm = dyn.ppo.max_grad_norm;
+    if (ppo_) {
+        ppo_->apply_dynamic_config(dyn.ppo);
+    }
+
+    config_.policy_versions.train_against_old_chance = dyn.self_play.chance;
+    config_.policy_versions.steps_per_version = dyn.self_play.snapshot_interval;
+    if (policy_version_manager_) {
+        policy_version_manager_->set_self_play_params(
+            dyn.self_play.chance,
+            dyn.self_play.snapshot_interval);
+    }
+}
+
+void Learner::poll_and_apply_dynamic_updates(cudaStream_t stream) {
+    const bool is_rank0 = (distributed_.rank() == 0);
+    bool has_config_update = false;
+    bool has_rollback_request = false;
+    int64_t rollback_request_id = 0;
+    std::string rollback_target = "best";
+    DynamicConfig pending_dyn = active_dynamic_cfg_;
+
+    if (is_rank0) {
+        if (!config_.config_path.empty()) {
+            std::string raw_cfg;
+            if (read_file_text_if_exists(config_.config_path, raw_cfg) &&
+                raw_cfg != config_last_contents_) {
+                try {
+                    const DynamicConfig parsed = parse_dynamic_config_json(raw_cfg);
+                    for (const std::string& warn :
+                         detect_structural_mismatches(parsed, active_structural_)) {
+                        std::cerr << "[HotReload Warning] " << warn << '\n';
+                    }
+                    pending_dyn = parsed;
+                    has_config_update = true;
+                    config_last_contents_ = std::move(raw_cfg);
+                } catch (const std::exception& e) {
+                    config_last_contents_ = std::move(raw_cfg);
+                    std::cerr << "[HotReload Warning] Ignoring invalid config '"
+                              << config_.config_path.string() << "': " << e.what() << '\n';
+                }
+            }
+        }
+
+        if (!config_.save_path.empty()) {
+            const std::filesystem::path rb_path = config_.save_path / "rollback_request.json";
+            std::string raw_rb;
+            if (read_file_text_if_exists(rb_path, raw_rb)) {
+                try {
+                    const json::JsonValue rb_json = json::JsonValue::parse(raw_rb);
+                    if (rb_json.is_object()) {
+                        int64_t req_id = 0;
+                        if (const auto* id_val = rb_json.find("request_id")) {
+                            req_id = id_val->as_int64();
+                        }
+                        std::string target = "best";
+                        if (const auto* tgt_val = rb_json.find("target")) {
+                            target = tgt_val->as_string();
+                        }
+                        if (req_id > last_rollback_request_id_ && is_safe_single_subdir(target)) {
+                            const std::filesystem::path target_state =
+                                config_.save_path / target / "TRAIN_STATE.json";
+                            std::error_code ec;
+                            if (std::filesystem::exists(target_state, ec)) {
+                                has_rollback_request = true;
+                                rollback_request_id = req_id;
+                                rollback_target = std::move(target);
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "[Rollback Warning] Ignoring malformed rollback_request.json: "
+                              << e.what() << '\n';
+                }
+            }
+        }
+    }
+
+    if (!has_config_update && !has_rollback_request && !distributed_.is_distributed()) {
+        return;
+    }
+
+    PackedDynamicConfig packed = pack_dynamic_config(
+        pending_dyn,
+        has_config_update,
+        has_rollback_request,
+        rollback_request_id);
+
+    if (distributed_.is_distributed()) {
+        distributed_.broadcast_bytes(&packed, sizeof(packed), stream);
+    }
+
+    if (packed.has_config_update != 0U) {
+        const DynamicConfig dyn = unpack_dynamic_config(packed);
+        apply_dynamic_config_runtime(dyn, /*update_env_set=*/true);
+        if (is_rank0) {
+            std::cout << "[HotReload] Applied config version=" << dyn.version
+                      << " (lr=" << dyn.ppo.lr
+                      << ", ent_coef=" << dyn.ppo.ent_coef
+                      << ", epochs=" << dyn.ppo.epochs
+                      << ", mb=" << dyn.ppo.minibatch_size << ")\n";
+        }
+    }
+
+    if (packed.has_rollback_request != 0U) {
+        const std::filesystem::path rb_dir = config_.save_path / rollback_target;
+        std::error_code ec;
+        if (is_rank0 || std::filesystem::exists(rb_dir / "TRAIN_STATE.json", ec)) {
+            rollback_to_checkpoint(rb_dir);
+        }
+        if (distributed_.is_distributed()) {
+            distributed_.broadcast_models(ppo_->models(), stream);
+        }
+        if (is_rank0) {
+            last_rollback_request_id_ = packed.rollback_request_id;
+            std::filesystem::remove(config_.save_path / "rollback_request.json", ec);
+            std::cout << "[Rollback] Restored weights, optimizers, and Welford stats from "
+                      << rb_dir.string() << " (request_id=" << packed.rollback_request_id
+                      << ", preserving update=" << current_update_
+                      << ", global_steps=" << global_steps_ << ")\n";
+        }
     }
 }
 
@@ -725,6 +1100,49 @@ void Learner::load_checkpoint(const std::filesystem::path& folder) {
     total_goals_ = state.total_goals;
 }
 
+void Learner::rollback_to_checkpoint(const std::filesystem::path& folder) {
+    if (!std::filesystem::is_directory(folder)) {
+        throw std::runtime_error(
+            "Learner::rollback_to_checkpoint: directory does not exist: " + folder.string());
+    }
+
+    const TrainStateData state = parse_train_state_file(folder / "TRAIN_STATE.json");
+    if (state.mode != config_.mode ||
+        state.obs_dim != static_cast<int64_t>(env_set_->obs_dim()) ||
+        state.num_actions != static_cast<int64_t>(env_set_->num_actions()) ||
+        state.add_layer_norm != config_.ppo.policy.add_layer_norm) {
+        throw std::runtime_error(
+            "Learner::rollback_to_checkpoint: incompatible checkpoint topology at " +
+            folder.string());
+    }
+    if (!state.policy_layer_sizes.empty() &&
+        state.policy_layer_sizes != config_.ppo.policy.layer_sizes) {
+        throw std::runtime_error(
+            "Learner::rollback_to_checkpoint: policy_layer_sizes mismatch");
+    }
+    if (!state.critic_layer_sizes.empty() &&
+        state.critic_layer_sizes != config_.ppo.critic.layer_sizes) {
+        throw std::runtime_error(
+            "Learner::rollback_to_checkpoint: critic_layer_sizes mismatch");
+    }
+
+    c10::cuda::CUDAStreamGuard stream_guard(env_view_->cuda_stream());
+    ppo_->load_from(folder);
+
+    if (obs_stat_) {
+        const std::filesystem::path obs_stat_path = folder / "OBS_STAT.json";
+        if (std::filesystem::exists(obs_stat_path)) {
+            obs_stat_->load(obs_stat_path, env_set_->stream());
+        }
+    }
+    if (return_stat_) {
+        const std::filesystem::path ret_stat_path = folder / "RETURN_STAT.json";
+        if (std::filesystem::exists(ret_stat_path)) {
+            return_stat_->load(ret_stat_path, env_set_->stream());
+        }
+    }
+}
+
 TrainSummary Learner::run() {
     c10::cuda::CUDAStreamGuard stream_guard(env_view_->cuda_stream());
 
@@ -787,6 +1205,50 @@ TrainSummary Learner::run() {
     torch::Tensor goals_acc = torch::zeros({}, i64_opts);
     torch::Tensor reward_sum_acc = torch::zeros({}, f32_opts);
 
+    // Pre-allocated GPU telemetry accumulators (zeroed once per update, downloaded once per update).
+    torch::Tensor blue_goals_acc = torch::zeros({}, i64_opts);
+    torch::Tensor orange_goals_acc = torch::zeros({}, i64_opts);
+    torch::Tensor aerial_touches_acc = torch::zeros({}, i64_opts);
+    torch::Tensor shots_acc = torch::zeros({}, i64_opts);
+    torch::Tensor shot_speed_sum_acc = torch::zeros({}, f32_opts);
+    torch::Tensor demos_acc = torch::zeros({}, i64_opts);
+    torch::Tensor supersonic_acc = torch::zeros({}, i64_opts);
+    torch::Tensor boost_sum_acc = torch::zeros({}, f32_opts);
+
+    StepTelemetryAccumulators telemetry_acc{};
+    telemetry_acc.d_blue_goals = blue_goals_acc.data_ptr<int64_t>();
+    telemetry_acc.d_orange_goals = orange_goals_acc.data_ptr<int64_t>();
+    telemetry_acc.d_aerial_touches = aerial_touches_acc.data_ptr<int64_t>();
+    telemetry_acc.d_shots = shots_acc.data_ptr<int64_t>();
+    telemetry_acc.d_shot_speed_sum = shot_speed_sum_acc.data_ptr<float>();
+    telemetry_acc.d_demos = demos_acc.data_ptr<int64_t>();
+    telemetry_acc.d_supersonic_count = supersonic_acc.data_ptr<int64_t>();
+    telemetry_acc.d_boost_sum = boost_sum_acc.data_ptr<float>();
+
+    const auto& ball_soa = env_set_->sim_context().GetBallState();
+    const auto& car_soa = env_set_->sim_context().GetCarState();
+    const float telemetry_aerial_min_z =
+        (config_.env_config.reward_config.air_touch.min_height > 0.0f)
+            ? config_.env_config.reward_config.air_touch.min_height
+            : 250.0f;
+
+    const bool is_rank0 = (distributed_.rank() == 0);
+    std::ofstream metrics_ofs;
+    if (is_rank0 && !config_.metrics_path.empty()) {
+        const auto parent = config_.metrics_path.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        const std::ios::openmode mode = (start_update == 0 && config_.resume_path.empty())
+            ? (std::ios::binary | std::ios::trunc)
+            : (std::ios::binary | std::ios::app);
+        metrics_ofs.open(config_.metrics_path, mode);
+        if (!metrics_ofs.is_open()) {
+            throw std::runtime_error(
+                "Learner::run: failed to open metrics file: " + config_.metrics_path.string());
+        }
+    }
+
     RolloutGraphGuard graph_guard(stream);
     CudaEventHandle rollout_start_ev;
     CudaEventHandle rollout_end_ev;
@@ -796,17 +1258,20 @@ TrainSummary Learner::run() {
     GIGALEARN_CUDA_CHECK(cudaGetDeviceProperties(&dev_prop, env_set_->device_index()));
 
     const int64_t eff_mb = std::min(config_.ppo.minibatch_size, full_batch_size);
-    std::cout << "GigaLearn-CUDA Pure-GPU PPO | device=" << dev_prop.name
-              << " (cuda:" << env_set_->device_index() << ") | mode=" << config_.mode
-              << " (N=" << N << ", C=" << C << ", T=" << T
-              << ", batch=" << full_batch_size << ", mb=" << eff_mb
-              << ", epochs=" << config_.ppo.epochs
-              << ", graph=" << (config_.use_cuda_graph ? "on" : "off")
-              << ", amp=" << amp_mode_name(config_.ppo.amp_mode)
-              << ", self_play=" << (config_.policy_versions.train_against_old ? "on" : "off")
-              << ", updates=" << start_update << "->" << nominal_target_updates
-              << ", obs_dim=" << obs_dim
-              << ", actions=" << num_actions << ")\n";
+    if (is_rank0) {
+        std::cout << "GigaLearn-CUDA Pure-GPU PPO | device=" << dev_prop.name
+                  << " (cuda:" << env_set_->device_index() << ") | mode=" << config_.mode
+                  << " (N=" << N << ", C=" << C << ", T=" << T
+                  << ", batch=" << full_batch_size << ", mb=" << eff_mb
+                  << ", epochs=" << config_.ppo.epochs
+                  << ", graph=" << (config_.use_cuda_graph ? "on" : "off")
+                  << ", amp=" << amp_mode_name(config_.ppo.amp_mode)
+                  << ", self_play=" << (config_.policy_versions.train_against_old ? "on" : "off")
+                  << ", world_size=" << distributed_.world_size()
+                  << ", updates=" << start_update << "->" << nominal_target_updates
+                  << ", obs_dim=" << obs_dim
+                  << ", actions=" << num_actions << ")\n";
+    }
 
     TrainSummary summary{};
     int64_t total_amp_overflow_skips = 0;
@@ -823,7 +1288,7 @@ TrainSummary Learner::run() {
         (config_.env_config.obs_config.mode == ObsMode::DefaultObsPadded &&
          config_.env_config.obs_config.shuffle_padded);
 
-    std::mt19937_64 self_play_rng(config_.env_config.seed ^ 0x517CC1B727220A95ULL);
+    std::mt19937_64 self_play_rng(config_.shared_seed ^ 0x517CC1B727220A95ULL);
 
     using Clock = std::chrono::steady_clock;
     const auto render_interval = (config_.render_fps > 0.0)
@@ -859,6 +1324,8 @@ TrainSummary Learner::run() {
             }
         }
 
+        poll_and_apply_dynamic_updates(stream);
+
         bool use_self_play = false;
         if (config_.policy_versions.train_against_old &&
             policy_version_manager_ &&
@@ -884,6 +1351,14 @@ TrainSummary Learner::run() {
         touches_acc.zero_();
         goals_acc.zero_();
         reward_sum_acc.zero_();
+        blue_goals_acc.zero_();
+        orange_goals_acc.zero_();
+        aerial_touches_acc.zero_();
+        shots_acc.zero_();
+        shot_speed_sum_acc.zero_();
+        demos_acc.zero_();
+        supersonic_acc.zero_();
+        boost_sum_acc.zero_();
 
         GIGALEARN_CUDA_CHECK(cudaEventRecord(rollout_start_ev.get(), stream));
 
@@ -986,6 +1461,25 @@ TrainSummary Learner::run() {
                         touches_acc.data_ptr<int64_t>(),
                         goals_acc.data_ptr<int64_t>(),
                         reward_sum_acc.data_ptr<float>(),
+                        stream);
+
+                    launch_accumulate_step_telemetry(
+                        static_cast<uint32_t>(N),
+                        static_cast<uint32_t>(C),
+                        telemetry_aerial_min_z,
+                        env_set_->is_goal(),
+                        env_set_->scoring_team(),
+                        env_set_->delta_touches(),
+                        env_set_->delta_shots(),
+                        env_set_->delta_demos(),
+                        ball_soa.vel_x,
+                        ball_soa.vel_y,
+                        ball_soa.vel_z,
+                        car_soa.pos_z,
+                        car_soa.is_on_ground,
+                        car_soa.is_supersonic,
+                        car_soa.boost,
+                        telemetry_acc,
                         stream);
 
                     env_set_->reset_masked(nullptr);
@@ -1163,6 +1657,25 @@ TrainSummary Learner::run() {
                         reward_sum_acc.data_ptr<float>(),
                         stream);
 
+                    launch_accumulate_step_telemetry(
+                        static_cast<uint32_t>(N),
+                        static_cast<uint32_t>(C),
+                        telemetry_aerial_min_z,
+                        env_set_->is_goal(),
+                        env_set_->scoring_team(),
+                        env_set_->delta_touches(),
+                        env_set_->delta_shots(),
+                        env_set_->delta_demos(),
+                        ball_soa.vel_x,
+                        ball_soa.vel_y,
+                        ball_soa.vel_z,
+                        car_soa.pos_z,
+                        car_soa.is_on_ground,
+                        car_soa.is_supersonic,
+                        car_soa.boost,
+                        telemetry_acc,
+                        stream);
+
                     env_set_->reset_masked(nullptr);
                     launch_add_i64(d_step_idx, 1, stream);
 
@@ -1223,6 +1736,25 @@ TrainSummary Learner::run() {
                     touches_acc.add_(env_touches_view.sum(torch::kInt64));
                     goals_acc.add_(env_is_goal_view.to(torch::kInt64).sum());
                     reward_sum_acc.add_(env_rewards_view.sum());
+
+                    launch_accumulate_step_telemetry(
+                        static_cast<uint32_t>(N),
+                        static_cast<uint32_t>(C),
+                        telemetry_aerial_min_z,
+                        env_set_->is_goal(),
+                        env_set_->scoring_team(),
+                        env_set_->delta_touches(),
+                        env_set_->delta_shots(),
+                        env_set_->delta_demos(),
+                        ball_soa.vel_x,
+                        ball_soa.vel_y,
+                        ball_soa.vel_z,
+                        car_soa.pos_z,
+                        car_soa.is_on_ground,
+                        car_soa.is_supersonic,
+                        car_soa.boost,
+                        telemetry_acc,
+                        stream);
 
                     if (config_.trunc_bootstrap) {
                         if (config_.normalize_obs) {
@@ -1327,6 +1859,25 @@ TrainSummary Learner::run() {
                     goals_acc.add_(env_is_goal_view.to(torch::kInt64).sum());
                     reward_sum_acc.add_(new_rewards.sum());
 
+                    launch_accumulate_step_telemetry(
+                        static_cast<uint32_t>(N),
+                        static_cast<uint32_t>(C),
+                        telemetry_aerial_min_z,
+                        env_set_->is_goal(),
+                        env_set_->scoring_team(),
+                        env_set_->delta_touches(),
+                        env_set_->delta_shots(),
+                        env_set_->delta_demos(),
+                        ball_soa.vel_x,
+                        ball_soa.vel_y,
+                        ball_soa.vel_z,
+                        car_soa.pos_z,
+                        car_soa.is_on_ground,
+                        car_soa.is_supersonic,
+                        car_soa.boost,
+                        telemetry_acc,
+                        stream);
+
                     if (config_.trunc_bootstrap) {
                         torch::Tensor post_all_obs = env_obs_view;
                         if (config_.normalize_obs) {
@@ -1422,7 +1973,7 @@ TrainSummary Learner::run() {
             return_stat_->update_async(buffer_->raw_returns(), stream);
         }
 
-        const PPOMetrics ppo_metrics = ppo_->learn(*buffer_);
+        const PPOMetrics ppo_metrics = ppo_->learn(*buffer_, &distributed_, stream);
 
         GIGALEARN_CUDA_CHECK(cudaEventRecord(update_end_ev.get(), stream));
         GIGALEARN_CUDA_CHECK(cudaEventSynchronize(update_end_ev.get()));
@@ -1446,11 +1997,17 @@ TrainSummary Learner::run() {
         const float mean_reward =
             reward_sum_acc.item<float>() / static_cast<float>(active_batch_size);
 
-        if (!std::isfinite(mean_reward)) {
-            throw std::runtime_error(
-                "Learner::run: non-finite mean_reward detected at update " +
-                std::to_string(update));
-        }
+        const int64_t blue_goals = blue_goals_acc.item<int64_t>();
+        const int64_t orange_goals = orange_goals_acc.item<int64_t>();
+        const int64_t aerial_touches = aerial_touches_acc.item<int64_t>();
+        const int64_t shots = shots_acc.item<int64_t>();
+        const float shot_speed_sum = shot_speed_sum_acc.item<float>();
+        const int64_t demos = demos_acc.item<int64_t>();
+        const int64_t supersonic_count = supersonic_acc.item<int64_t>();
+        const float boost_sum = boost_sum_acc.item<float>();
+
+        const int64_t total_nan_count =
+            ppo_metrics.nan_count + (!std::isfinite(mean_reward) ? 1 : 0);
 
         const double sps_env = static_cast<double>(active_batch_size) / rollout_sec;
         const double sps_train = static_cast<double>(active_batch_size) / total_sec;
@@ -1505,10 +2062,13 @@ TrainSummary Learner::run() {
         summary.entropy = ppo_metrics.entropy;
         summary.approx_kl = ppo_metrics.approx_kl;
         summary.clip_fraction = ppo_metrics.clip_fraction;
+        summary.explained_variance = ppo_metrics.explained_variance;
         summary.vram_allocated_mb = vram_allocated_mb;
         summary.vram_driver_used_mb = vram_driver_used_mb;
         summary.amp_scale = ppo_metrics.amp_scale;
         summary.amp_overflow_skips = total_amp_overflow_skips;
+        summary.nan_count = total_nan_count;
+        summary.active_config_version = active_config_version_;
         summary.has_elo = config_.policy_versions.skill.enabled;
         if (policy_version_manager_) {
             summary.elo_rating = summary.has_elo
@@ -1531,11 +2091,94 @@ TrainSummary Learner::run() {
                                    active_batch_size))
             : nominal_target_updates;
 
-        if ((update % config_.log_interval_updates == 0) || is_final_update) {
+        // Compute reward-invariant telemetry rates per SPEC.md §7.2.
+        const double sim_minutes = std::max(
+            (static_cast<double>(N) * static_cast<double>(T) *
+             static_cast<double>(config_.env_config.default_tick_skip) *
+             static_cast<double>(constants::DELTA_TIME)) /
+                60.0,
+            1e-9);
+        double goals_per_min = 0.0;
+        double conceded_per_min = 0.0;
+        if (C == 1) {
+            goals_per_min = static_cast<double>(goals) / sim_minutes;
+            conceded_per_min = 0.0;
+        } else if (use_self_play) {
+            const int64_t goals_for = (new_team == 0) ? blue_goals : orange_goals;
+            const int64_t conceded = (new_team == 0) ? orange_goals : blue_goals;
+            goals_per_min = static_cast<double>(goals_for) / sim_minutes;
+            conceded_per_min = static_cast<double>(conceded) / sim_minutes;
+        } else {
+            goals_per_min = static_cast<double>(blue_goals + orange_goals) / (2.0 * sim_minutes);
+            conceded_per_min = goals_per_min;
+        }
+        const double touches_per_min = static_cast<double>(touches) / sim_minutes;
+        const double aerial_touch_pct =
+            (touches > 0) ? (100.0 * static_cast<double>(aerial_touches) / static_cast<double>(touches)) : 0.0;
+        const double avg_shot_speed =
+            (shots > 0) ? (static_cast<double>(shot_speed_sum) / static_cast<double>(shots)) : 0.0;
+        const double car_steps = static_cast<double>(std::max<int64_t>(T * B, 1));
+        const double supersonic_pct =
+            100.0 * static_cast<double>(supersonic_count) / car_steps;
+        const double avg_boost =
+            static_cast<double>(boost_sum) / car_steps;
+
+        // Always emit and flush metrics.jsonl BEFORE throwing on total_nan_count > 0.
+        if (is_rank0 && metrics_ofs.is_open() &&
+            ((update % config_.log_interval_updates == 0) || is_final_update || total_nan_count > 0)) {
+            metrics_ofs << std::setprecision(9)
+                        << "{\"update\": " << current_update_
+                        << ", \"total_steps\": " << global_steps_
+                        << ", \"env_steps\": " << env_steps_
+                        << ", \"timestamp\": \"" << utc_iso8601_now() << "\""
+                        << ", \"goals_per_min\": ";
+            write_json_number_or_null(metrics_ofs, goals_per_min);
+            metrics_ofs << ", \"conceded_per_min\": ";
+            write_json_number_or_null(metrics_ofs, conceded_per_min);
+            metrics_ofs << ", \"touches_per_min\": ";
+            write_json_number_or_null(metrics_ofs, touches_per_min);
+            metrics_ofs << ", \"aerial_touch_pct\": ";
+            write_json_number_or_null(metrics_ofs, aerial_touch_pct);
+            metrics_ofs << ", \"avg_shot_speed\": ";
+            write_json_number_or_null(metrics_ofs, avg_shot_speed);
+            metrics_ofs << ", \"demos\": " << demos
+                        << ", \"supersonic_pct\": ";
+            write_json_number_or_null(metrics_ofs, supersonic_pct);
+            metrics_ofs << ", \"avg_boost\": ";
+            write_json_number_or_null(metrics_ofs, avg_boost);
+            metrics_ofs << ", \"elo\": ";
+            write_json_number_or_null(metrics_ofs, summary.elo_rating);
+            metrics_ofs << ", \"win_rate_vs_snapshots\": ";
+            write_json_number_or_null(metrics_ofs, summary.win_rate);
+            metrics_ofs << ", \"approx_kl\": ";
+            write_json_number_or_null(metrics_ofs, ppo_metrics.approx_kl);
+            metrics_ofs << ", \"clip_fraction\": ";
+            write_json_number_or_null(metrics_ofs, ppo_metrics.clip_fraction);
+            metrics_ofs << ", \"entropy\": ";
+            write_json_number_or_null(metrics_ofs, ppo_metrics.entropy);
+            metrics_ofs << ", \"value_loss\": ";
+            write_json_number_or_null(metrics_ofs, ppo_metrics.value_loss);
+            metrics_ofs << ", \"explained_variance\": ";
+            write_json_number_or_null(metrics_ofs, ppo_metrics.explained_variance);
+            metrics_ofs << ", \"sps_env\": ";
+            write_json_number_or_null(metrics_ofs, sps_env);
+            metrics_ofs << ", \"sps_train\": ";
+            write_json_number_or_null(metrics_ofs, sps_train);
+            metrics_ofs << ", \"vram_mb\": ";
+            write_json_number_or_null(metrics_ofs, vram_driver_used_mb);
+            metrics_ofs << ", \"amp_scale\": ";
+            write_json_number_or_null(metrics_ofs, ppo_metrics.amp_scale);
+            metrics_ofs << ", \"nan_count\": " << total_nan_count
+                        << ", \"active_config_version\": " << active_config_version_
+                        << "}\n";
+            metrics_ofs.flush();
+        }
+
+        if (is_rank0 && ((update % config_.log_interval_updates == 0) || is_final_update || total_nan_count > 0)) {
             std::printf(
                 "update=%4lld/%lld | global_steps=%10lld | sps_env=%10.0f | sps_train=%10.0f | "
                 "mean_reward=%+.5f | touches=%5lld | goals=%4lld | "
-                "policy_loss=%+.5f | value_loss=%.5f | entropy=%.4f | "
+                "policy_loss=%+.5f | value_loss=%.5f | entropy=%.4f | ev=%.3f | "
                 "kl=%.5f | clip=%.3f | vram_mb=%.1f (gpu_used=%.1f)",
                 static_cast<long long>(update),
                 static_cast<long long>(display_total_updates),
@@ -1548,6 +2191,7 @@ TrainSummary Learner::run() {
                 ppo_metrics.policy_loss,
                 ppo_metrics.value_loss,
                 ppo_metrics.entropy,
+                ppo_metrics.explained_variance,
                 ppo_metrics.approx_kl,
                 ppo_metrics.clip_fraction,
                 vram_allocated_mb,
@@ -1573,10 +2217,40 @@ TrainSummary Learner::run() {
             std::printf("\n");
             std::fflush(stdout);
         }
+
+        if (total_nan_count > 0) {
+            throw std::runtime_error(
+                "Learner::run: non-finite training loss/metric/reward detected at update " +
+                std::to_string(update) + " (nan_count=" + std::to_string(total_nan_count) + ")");
+        }
+
+        if (is_rank0 && !config_.save_path.empty()) {
+            const bool periodic_due =
+                config_.save_interval_updates > 0 &&
+                (static_cast<uint64_t>(update) % config_.save_interval_updates == 0);
+            if (periodic_due) {
+                save_checkpoint(config_.save_path);
+                if (!has_saved_best_ && !config_.policy_versions.skill.enabled) {
+                    save_checkpoint(config_.save_path / "best");
+                    has_saved_best_ = true;
+                }
+            }
+            if (skill_result.ran) {
+                if (!has_saved_best_ || static_cast<double>(skill_result.elo_rating) > best_elo_) {
+                    best_elo_ = static_cast<double>(skill_result.elo_rating);
+                    save_checkpoint(config_.save_path / "best");
+                    has_saved_best_ = true;
+                }
+            }
+        }
     }
 
-    if (!config_.save_path.empty()) {
+    if (is_rank0 && !config_.save_path.empty()) {
         save_checkpoint(config_.save_path);
+        if (!has_saved_best_) {
+            save_checkpoint(config_.save_path / "best");
+            has_saved_best_ = true;
+        }
     }
 
     return summary;

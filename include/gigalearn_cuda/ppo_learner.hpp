@@ -3,6 +3,7 @@
 #include "gigalearn_cuda/experience_buffer.hpp"
 #include "gigalearn_cuda/models.hpp"
 
+#include <cuda_runtime.h>
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -10,6 +11,9 @@
 #include <optional>
 
 namespace gigalearn_cuda {
+
+class DistributedContext;
+struct DynamicPPOConfig;
 
 struct PPOLearnerConfig {
     int64_t rollout_steps = 32;
@@ -59,9 +63,11 @@ struct PPOMetrics {
     float entropy = 0.0f;
     float approx_kl = 0.0f;
     float clip_fraction = 0.0f;
+    float explained_variance = 0.0f;
     int64_t num_minibatches = 0;
     float amp_scale = 1.0f;
     int64_t amp_overflow_skips = 0;
+    int64_t nan_count = 0;
 };
 
 class PPOLearner {
@@ -100,11 +106,15 @@ public:
         const torch::Tensor& obs,
         const torch::Tensor& action_masks);
 
-    PPOMetrics learn(ExperienceBuffer& buffer);
+    PPOMetrics learn(
+        ExperienceBuffer& buffer,
+        DistributedContext* dist = nullptr,
+        cudaStream_t stream = nullptr);
 
     void save_to(const std::filesystem::path& folder) const;
     void load_from(const std::filesystem::path& folder);
     void set_learning_rates(double policy_lr, double critic_lr);
+    void apply_dynamic_config(const DynamicPPOConfig& ppo_cfg);
 
     [[nodiscard]] int64_t obs_dim() const noexcept { return obs_dim_; }
     [[nodiscard]] int64_t num_actions() const noexcept { return num_actions_; }

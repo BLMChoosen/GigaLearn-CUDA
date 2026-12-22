@@ -1,5 +1,9 @@
 #include "gigalearn_cuda/experience_buffer.hpp"
+#include "gigalearn_cuda/models.hpp"
 
+#include <c10/cuda/CUDAGuard.h>
+
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -55,11 +59,16 @@ ExperienceBuffer::ExperienceBuffer(
     , num_actions_(num_actions)
     , total_samples_(rollout_steps * num_envs * cars_per_env)
     , active_total_samples_(rollout_steps * num_envs * cars_per_env)
-    , device_(device)
+    , device_(device.is_cuda() ? normalize_cuda_device(device) : device)
 {
     if (rollout_steps_ <= 0 || num_envs_ <= 0 || cars_per_env_ <= 0 ||
         obs_dim_ <= 0 || num_actions_ <= 0) {
         throw std::invalid_argument("ExperienceBuffer dimensions must all be > 0");
+    }
+
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
     }
 
     const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device_);
@@ -85,6 +94,10 @@ ExperienceBuffer::ExperienceBuffer(
 }
 
 void ExperienceBuffer::refresh_views() {
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     if (active_batch_agents_ == batch_agents_) {
         obs_ = obs_storage_;
         action_masks_ = action_masks_storage_;
@@ -232,6 +245,10 @@ void ExperienceBuffer::set_trunc_values(int64_t t, const torch::Tensor& trunc_va
 }
 
 torch::Tensor ExperienceBuffer::sample_permutation() const {
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     return torch::randperm(
         active_total_samples_,
         torch::TensorOptions().dtype(torch::kInt64).device(device_));

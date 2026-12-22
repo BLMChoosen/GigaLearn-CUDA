@@ -23,18 +23,6 @@
 namespace gigalearn_cuda {
 namespace {
 
-torch::Device normalize_cuda_device(torch::Device device) {
-    if (!device.is_cuda()) {
-        throw std::invalid_argument("PolicyVersionManager requires a CUDA device");
-    }
-    if (!device.has_index()) {
-        int current = 0;
-        GIGALEARN_CUDA_CHECK(cudaGetDevice(&current));
-        return torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(current));
-    }
-    return device;
-}
-
 std::string json_escape(std::string_view sv) {
     std::string out;
     out.reserve(sv.size() + 4);
@@ -357,6 +345,7 @@ PolicyVersionManager::PolicyVersionManager(
         throw std::invalid_argument("PolicyVersionManager: num_actions must be > 0");
     }
     validate_manager_config(config_, base_env_config_);
+    base_env_config_.device_id = device_.index();
 
     if (config_.save_versions && config_.versions_dir.empty()) {
         config_.versions_dir = std::filesystem::path("checkpoints") / "policy_versions";
@@ -441,6 +430,10 @@ void PolicyVersionManager::copy_policy_weights(const ModelSet& src, ModelSet& ds
         throw std::invalid_argument(
             "PolicyVersionManager::copy_policy_weights: both ModelSets must contain 'policy'");
     }
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (dst_policy->device().is_cuda()) {
+        cuda_guard.emplace(dst_policy->device().index());
+    }
 
     const Model* src_shared = src.get("shared_head");
     Model* dst_shared = dst.get("shared_head");
@@ -519,6 +512,7 @@ PolicyVersion& PolicyVersionManager::add_version(
     if (global_steps < 0) {
         throw std::invalid_argument("PolicyVersionManager::add_version: global_steps must be >= 0");
     }
+    c10::cuda::CUDAGuard device_guard(device_.index());
 
     auto cloned = clone_policy_models(source, device_);
 
@@ -1003,6 +997,24 @@ SkillMatchResult PolicyVersionManager::on_update(
     }
 
     return result;
+}
+
+void PolicyVersionManager::set_self_play_params(
+    float train_against_old_chance,
+    int64_t steps_per_version)
+{
+    if (!std::isfinite(train_against_old_chance) ||
+        train_against_old_chance < 0.0f ||
+        train_against_old_chance > 1.0f) {
+        throw std::invalid_argument(
+            "PolicyVersionManager::set_self_play_params: chance must be in [0, 1]");
+    }
+    if (steps_per_version < 0) {
+        throw std::invalid_argument(
+            "PolicyVersionManager::set_self_play_params: steps_per_version must be >= 0");
+    }
+    config_.train_against_old_chance = train_against_old_chance;
+    config_.steps_per_version = steps_per_version;
 }
 
 std::string PolicyVersionManager::ratings_to_json() const {

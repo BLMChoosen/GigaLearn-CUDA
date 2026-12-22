@@ -149,6 +149,7 @@ public:
     }
 
     [[nodiscard]] const PolicyVersionConfig& config() const noexcept { return config_; }
+    void set_self_play_params(float train_against_old_chance, int64_t steps_per_version);
     [[nodiscard]] const std::vector<PolicyVersion>& versions() const noexcept { return versions_; }
     [[nodiscard]] std::vector<PolicyVersion>& versions() noexcept { return versions_; }
     [[nodiscard]] std::size_t num_versions() const noexcept { return versions_.size(); }

@@ -176,6 +176,8 @@ enum class AmpMode : uint8_t {
     Bf16 = 2
 };
 
+[[nodiscard]] torch::Device normalize_cuda_device(torch::Device device);
+
 [[nodiscard]] AmpMode parse_amp_mode(const std::string& mode);
 [[nodiscard]] const char* amp_mode_name(AmpMode mode) noexcept;
 

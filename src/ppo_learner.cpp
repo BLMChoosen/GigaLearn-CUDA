@@ -1,4 +1,9 @@
 #include "gigalearn_cuda/ppo_learner.hpp"
+#include "gigalearn_cuda/config.hpp"
+#include "gigalearn_cuda/distributed.hpp"
+
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
 #include <cmath>
@@ -88,11 +93,15 @@ PPOLearner::PPOLearner(
     : obs_dim_(obs_dim)
     , num_actions_(num_actions)
     , config_(std::move(config))
-    , device_(device)
+    , device_(device.is_cuda() ? normalize_cuda_device(device) : device)
 {
     validate_ppo_config(obs_dim_, num_actions_, config_);
     if (config_.amp_mode != AmpMode::None && !device_.is_cuda()) {
         throw std::invalid_argument("PPOLearner: AMP modes (fp16/bf16) require a CUDA device");
+    }
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
     }
     grad_scaler_.emplace(
         device_,
@@ -123,6 +132,12 @@ void PPOLearner::make_models(
     torch::Device device,
     ModelSet& out_models)
 {
+    const torch::Device norm_dev = device.is_cuda() ? normalize_cuda_device(device) : device;
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (norm_dev.is_cuda()) {
+        cuda_guard.emplace(norm_dev.index());
+    }
+
     ModelConfig full_policy_cfg(policy_config);
     full_policy_cfg.num_inputs = obs_dim;
     full_policy_cfg.num_outputs = num_actions;
@@ -145,12 +160,12 @@ void PPOLearner::make_models(
         full_policy_cfg.num_inputs = head_out;
         full_critic_cfg.num_inputs = head_out;
 
-        out_models.add(std::make_unique<Model>("shared_head", full_shared_cfg, device));
+        out_models.add(std::make_unique<Model>("shared_head", full_shared_cfg, norm_dev));
     }
 
-    out_models.add(std::make_unique<Model>("policy", full_policy_cfg, device));
+    out_models.add(std::make_unique<Model>("policy", full_policy_cfg, norm_dev));
     if (make_critic) {
-        out_models.add(std::make_unique<Model>("critic", full_critic_cfg, device));
+        out_models.add(std::make_unique<Model>("critic", full_critic_cfg, norm_dev));
     }
 }
 
@@ -162,6 +177,10 @@ void PPOLearner::infer_actions_and_values(
     torch::Tensor& out_values)
 {
     torch::NoGradGuard no_grad;
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     models_.set_train(false);
 
     torch::Tensor logits;
@@ -192,6 +211,10 @@ void PPOLearner::infer_actions_and_values(
 
 torch::Tensor PPOLearner::infer_critic(const torch::Tensor& obs) {
     torch::NoGradGuard no_grad;
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     models_.set_train(false);
 
     torch::Tensor values;
@@ -211,6 +234,10 @@ torch::Tensor PPOLearner::infer_policy_probs(
     const torch::Tensor& action_masks)
 {
     torch::NoGradGuard no_grad;
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     models_.set_train(false);
 
     torch::Tensor logits;
@@ -226,13 +253,38 @@ torch::Tensor PPOLearner::infer_policy_probs(
     return masked_log_probs(logits, action_masks, config_.policy_temperature).probs;
 }
 
-PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
+PPOMetrics PPOLearner::learn(
+    ExperienceBuffer& buffer,
+    DistributedContext* dist,
+    cudaStream_t stream)
+{
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
+    cudaStream_t active_stream = stream;
+    if (active_stream == nullptr && device_.is_cuda()) {
+        active_stream = c10::cuda::getCurrentCUDAStream(device_.index()).stream();
+    }
+
     models_.set_train(true);
 
     const int64_t total_samples = buffer.total_samples();
     const int64_t effective_mb_size = std::min(config_.minibatch_size, total_samples);
     if (effective_mb_size <= 0) {
         throw std::runtime_error("PPOLearner::learn: buffer has zero samples");
+    }
+
+    float explained_variance = 0.0f;
+    {
+        torch::NoGradGuard no_grad;
+        const torch::Tensor y_true = buffer.returns().reshape({-1}).to(torch::kFloat32);
+        const torch::Tensor y_pred = buffer.values().reshape({-1}).to(torch::kFloat32);
+        const torch::Tensor var_y = torch::var(y_true, /*unbiased=*/false);
+        const torch::Tensor var_diff = torch::var(y_true - y_pred, /*unbiased=*/false);
+        const torch::Tensor ev =
+            (1.0f - var_diff / (var_y + 1e-8f)).clamp(-10.0f, 1.0f);
+        explained_variance = ev.item<float>();
     }
 
     const auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(device_);
@@ -252,6 +304,7 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
 
     int64_t mb_count = 0;
     int64_t overflow_skips = 0;
+    int64_t nan_count = 0;
 
     for (int epoch = 0; epoch < config_.epochs; ++epoch) {
         const torch::Tensor perm = buffer.sample_permutation();
@@ -323,9 +376,18 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
                 models_.zero_grads(/*set_to_none=*/true);
                 if (grad_scaler_->is_enabled()) {
                     grad_scaler_->scale_loss(total_loss).backward();
+                    if (dist != nullptr && dist->is_distributed()) {
+                        dist->allreduce_gradients(all_params, active_stream);
+                    }
                     if (grad_scaler_->unscale_and_check(all_params)) {
-                        clip_grad_norm_device(all_params, config_.max_grad_norm);
-                        models_.step_optims();
+                        const torch::Tensor total_norm =
+                            clip_grad_norm_device(all_params, config_.max_grad_norm);
+                        if (total_norm.defined() && !torch::isfinite(total_norm).item<bool>()) {
+                            models_.zero_grads(/*set_to_none=*/true);
+                            ++nan_count;
+                        } else {
+                            models_.step_optims();
+                        }
                     } else {
                         models_.zero_grads(/*set_to_none=*/true);
                         ++overflow_skips;
@@ -333,8 +395,17 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
                     grad_scaler_->update();
                 } else {
                     total_loss.backward();
-                    clip_grad_norm_device(all_params, config_.max_grad_norm);
-                    models_.step_optims();
+                    if (dist != nullptr && dist->is_distributed()) {
+                        dist->allreduce_gradients(all_params, active_stream);
+                    }
+                    const torch::Tensor total_norm =
+                        clip_grad_norm_device(all_params, config_.max_grad_norm);
+                    if (total_norm.defined() && !torch::isfinite(total_norm).item<bool>()) {
+                        models_.zero_grads(/*set_to_none=*/true);
+                        ++nan_count;
+                    } else {
+                        models_.step_optims();
+                    }
                 }
             }
 
@@ -363,6 +434,7 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
     metrics.entropy = (entropy_sum * inv_mb).item<float>();
     metrics.approx_kl = (approx_kl_sum * inv_mb).item<float>();
     metrics.clip_fraction = (clip_frac_sum * inv_mb).item<float>();
+    metrics.explained_variance = explained_variance;
     metrics.num_minibatches = mb_count;
     metrics.amp_scale = grad_scaler_->current_scale();
     metrics.amp_overflow_skips = overflow_skips;
@@ -372,15 +444,20 @@ PPOMetrics PPOLearner::learn(ExperienceBuffer& buffer) {
         !std::isfinite(metrics.entropy) ||
         !std::isfinite(metrics.approx_kl) ||
         !std::isfinite(metrics.clip_fraction) ||
+        !std::isfinite(metrics.explained_variance) ||
         !std::isfinite(metrics.amp_scale)) {
-        throw std::runtime_error(
-            "PPOLearner::learn: non-finite PPO metric detected (NaN/Inf)");
+        ++nan_count;
     }
+    metrics.nan_count = nan_count;
 
     return metrics;
 }
 
 void PPOLearner::save_to(const std::filesystem::path& folder) const {
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
+    }
     models_.save(folder, /*save_optims=*/true);
 }
 
@@ -388,6 +465,10 @@ void PPOLearner::load_from(const std::filesystem::path& folder) {
     if (!std::filesystem::is_directory(folder)) {
         throw std::runtime_error(
             "PPOLearner::load_from: checkpoint directory does not exist: " + folder.string());
+    }
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (device_.is_cuda()) {
+        cuda_guard.emplace(device_.index());
     }
     models_.load(folder, /*allow_missing=*/false, /*load_optims=*/true);
     set_learning_rates(config_.policy_lr, config_.critic_lr);
@@ -400,6 +481,24 @@ void PPOLearner::set_learning_rates(double policy_lr, double critic_lr) {
         policy_lr,
         critic_lr,
         std::min(policy_lr, critic_lr));
+}
+
+void PPOLearner::apply_dynamic_config(const DynamicPPOConfig& ppo_cfg) {
+    PPOLearnerConfig candidate = config_;
+    candidate.policy_lr = ppo_cfg.lr;
+    candidate.critic_lr = ppo_cfg.lr;
+    candidate.ent_coef = ppo_cfg.ent_coef;
+    candidate.gamma = ppo_cfg.gamma;
+    candidate.gae_lambda = ppo_cfg.gae_lambda;
+    candidate.clip_coef = ppo_cfg.clip_range;
+    candidate.epochs = ppo_cfg.epochs;
+    candidate.minibatch_size = ppo_cfg.minibatch_size;
+    candidate.vf_coef = ppo_cfg.vf_coef;
+    candidate.max_grad_norm = ppo_cfg.max_grad_norm;
+    validate_ppo_config(obs_dim_, num_actions_, candidate);
+
+    config_ = std::move(candidate);
+    set_learning_rates(config_.policy_lr, config_.critic_lr);
 }
 
 } // namespace gigalearn_cuda
