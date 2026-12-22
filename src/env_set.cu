@@ -1,7 +1,9 @@
 #include "gigalearn_cuda/env_set.cuh"
 
+#include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace gigalearn_cuda {
@@ -9,6 +11,38 @@ namespace gigalearn_cuda {
 namespace {
 
 inline constexpr uint32_t kMaxPaddedTeamPlayers = 4;
+
+[[nodiscard]] MutatorWeights validate_and_normalize_mutator_weights(MutatorWeights weights) {
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < kNumMutators; ++i) {
+        const float w = weights.weights[i];
+        if (!std::isfinite(w) || w < 0.0f) {
+            throw std::invalid_argument(
+                "MutatorWeights contains invalid weight at index " + std::to_string(i));
+        }
+        sum += w;
+    }
+    if (sum <= 0.0f) {
+        weights.weights[0] = 1.0f;
+    }
+    return weights;
+}
+
+void validate_replay_bucket_weights_host(const ReplayBucketWeights& weights) {
+    for (uint32_t b = 0; b < kNumReplayBuckets; ++b) {
+        const float w = weights.weights[b];
+        if (!std::isfinite(w) || w < 0.0f) {
+            throw std::invalid_argument(
+                "ReplayBucketWeights contains invalid weight at bucket " + std::to_string(b));
+        }
+    }
+}
+
+void validate_state_setter_mode(StateSetterMode mode) {
+    if (static_cast<uint8_t>(mode) > static_cast<uint8_t>(StateSetterMode::WeightedCurriculum)) {
+        throw std::invalid_argument("Unsupported StateSetterMode value");
+    }
+}
 
 void validate_config(const GpuEnvSetConfig& config) {
     if (config.num_envs < 1U) {
@@ -27,17 +61,30 @@ void validate_config(const GpuEnvSetConfig& config) {
         throw std::invalid_argument("ObsConfig::max_players must be in [1, 4]");
     }
     validate_obs_config(config.cars_per_env, config.obs_config);
+    validate_state_setter_mode(config.state_setter_mode);
+    (void)validate_and_normalize_mutator_weights(config.mutator_weights);
+    validate_replay_bucket_weights_host(config.replay_bucket_weights);
+}
+
+[[nodiscard]] int validate_and_select_device(const GpuEnvSetConfig& config) {
+    validate_config(config);
+    int device_count = 0;
+    GIGALEARN_CUDA_CHECK(cudaGetDeviceCount(&device_count));
+    if (config.device_id < 0 || config.device_id >= device_count) {
+        throw std::invalid_argument(
+            "GpuEnvSetConfig::device_id=" + std::to_string(config.device_id) +
+            " out of range for device_count=" + std::to_string(device_count));
+    }
+    return config.device_id;
 }
 
 } // namespace
 
 GpuEnvSet::GpuEnvSet(const GpuEnvSetConfig& config)
-    : stream_()
+    : stream_(validate_and_select_device(config))
     , config_(config)
+    , device_index_(config.device_id)
 {
-    validate_config(config_);
-    GIGALEARN_CUDA_CHECK(cudaGetDevice(&device_index_));
-
     total_cars_ = config_.num_envs * config_.cars_per_env;
     obs_dim_ = compute_obs_dim(config_.cars_per_env, config_.obs_config);
 
@@ -52,6 +99,14 @@ GpuEnvSet::GpuEnvSet(const GpuEnvSetConfig& config)
     rng_states_.allocate(total_cars_sz);
     event_buffers_.allocate(config_.num_envs, config_.cars_per_env);
 
+    d_mutator_weights_.allocate(kNumMutators);
+    d_reward_config_.allocate(1);
+    d_terminal_config_.allocate(1);
+
+    set_mutator_weights(config_.mutator_weights);
+    set_reward_config(config_.reward_config);
+    set_terminal_config(config_.terminal_config);
+
     launch_init_rng(rng_states_.data(), total_cars_, config_.seed, stream_.get());
 
     sim_ctx_ = std::make_unique<rocketsim_cuda::SimContext>(
@@ -59,12 +114,20 @@ GpuEnvSet::GpuEnvSet(const GpuEnvSetConfig& config)
         config_.cars_per_env,
         stream_.get());
 
+    if (!config_.replay_path.empty()) {
+        replay_setter_ = std::make_unique<ReplayStateSetter>(
+            config_.replay_path,
+            config_.cars_per_env,
+            stream_.get());
+        replay_setter_->update_bucket_weights(config_.replay_bucket_weights, stream_.get());
+    }
+
     reset();
 }
 
 GpuEnvSet::~GpuEnvSet() noexcept {
-    if (step_graph_.valid() && stream_.valid()) {
-        cudaStreamSynchronize(stream_.get());
+    if (stream_.valid()) {
+        (void)cudaStreamSynchronize(stream_.get());
     }
     invalidate_cuda_graph();
 }
@@ -73,12 +136,15 @@ GpuEnvSet::GpuEnvSet(GpuEnvSet&&) noexcept = default;
 
 GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
     if (this != &other) {
-        // ADR-003: synchronize and destroy graph, GPU buffers, and SimContext before releasing the old stream_.
-        if (step_graph_.valid() && stream_.valid()) {
-            cudaStreamSynchronize(stream_.get());
+        // ADR-003: synchronize and destroy graph, GPU buffers, replay_setter_, and SimContext before releasing the old stream_.
+        if (stream_.valid()) {
+            (void)cudaStreamSynchronize(stream_.get());
         }
         invalidate_cuda_graph();
 
+        d_terminal_config_.free();
+        d_reward_config_.free();
+        d_mutator_weights_.free();
         event_buffers_ = DeviceEventBuffers{};
         rng_states_.free();
         reset_mask_.free();
@@ -88,15 +154,17 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
         parsed_actions_.free();
         action_masks_.free();
         obs_.free();
+        replay_setter_.reset();
         sim_ctx_.reset();
 
         stream_ = std::move(other.stream_);
-        config_ = other.config_;
+        config_ = std::move(other.config_);
         device_index_ = other.device_index_;
         total_cars_ = other.total_cars_;
         obs_dim_ = other.obs_dim_;
 
         sim_ctx_ = std::move(other.sim_ctx_);
+        replay_setter_ = std::move(other.replay_setter_);
         obs_ = std::move(other.obs_);
         action_masks_ = std::move(other.action_masks_);
         parsed_actions_ = std::move(other.parsed_actions_);
@@ -106,6 +174,9 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
         reset_mask_ = std::move(other.reset_mask_);
         rng_states_ = std::move(other.rng_states_);
         event_buffers_ = std::move(other.event_buffers_);
+        d_mutator_weights_ = std::move(other.d_mutator_weights_);
+        d_reward_config_ = std::move(other.d_reward_config_);
+        d_terminal_config_ = std::move(other.d_terminal_config_);
 
         step_graph_ = std::move(other.step_graph_);
         captured_actions_ptr_ = std::exchange(other.captured_actions_ptr_, nullptr);
@@ -120,18 +191,70 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
     return *this;
 }
 
+void GpuEnvSet::set_state_setter_mode(StateSetterMode mode) {
+    validate_state_setter_mode(mode);
+    config_.state_setter_mode = mode;
+}
+
+void GpuEnvSet::set_mutator_weights(const MutatorWeights& weights) {
+    const MutatorWeights normalized = validate_and_normalize_mutator_weights(weights);
+    config_.mutator_weights = normalized;
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        d_mutator_weights_.data(),
+        config_.mutator_weights.weights,
+        sizeof(float) * kNumMutators,
+        cudaMemcpyHostToDevice,
+        stream_.get()));
+}
+
+void GpuEnvSet::set_replay_bucket_weights(const ReplayBucketWeights& weights) {
+    validate_replay_bucket_weights_host(weights);
+    config_.replay_bucket_weights = weights;
+    if (replay_setter_) {
+        replay_setter_->update_bucket_weights(config_.replay_bucket_weights, stream_.get());
+    }
+}
+
+void GpuEnvSet::set_reward_config(const RewardConfig& cfg) {
+    config_.reward_config = cfg;
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        d_reward_config_.data(),
+        &config_.reward_config,
+        sizeof(RewardConfig),
+        cudaMemcpyHostToDevice,
+        stream_.get()));
+}
+
+void GpuEnvSet::set_terminal_config(const TerminalConfig& cfg) {
+    config_.terminal_config = cfg;
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        d_terminal_config_.data(),
+        &config_.terminal_config,
+        sizeof(TerminalConfig),
+        cudaMemcpyHostToDevice,
+        stream_.get()));
+}
+
+bool GpuEnvSet::replay_loaded() const noexcept {
+    return replay_setter_ != nullptr && !replay_setter_->empty();
+}
+
 void GpuEnvSet::reset() {
     const cudaStream_t stream = stream_.get();
 
     sim_ctx_->ResetToDefault();
 
     if (config_.state_setter_mode != StateSetterMode::KickoffState) {
+        const ReplayDeviceView replay_view =
+            replay_setter_ ? replay_setter_->device_view() : ReplayDeviceView{};
         launch_apply_state_setter(
             *sim_ctx_,
             config_.state_setter_mode,
             config_.random_state_config,
             nullptr,
             rng_states_.data(),
+            d_mutator_weights_.data(),
+            replay_view,
             config_.num_envs,
             config_.cars_per_env,
             stream);
@@ -145,9 +268,12 @@ void GpuEnvSet::reset() {
     event_buffers_.zero_async(stream);
 
     launch_snapshot_pre_step(
+        sim_ctx_->GetBallState(),
+        sim_ctx_->GetCarState(),
         sim_ctx_->GetGameEventCarEvents(),
         event_buffers_.view(),
-        total_cars_,
+        config_.num_envs,
+        config_.cars_per_env,
         stream);
 
     launch_build_obs(
@@ -187,20 +313,25 @@ void GpuEnvSet::step_core(const int32_t* d_actions, uint32_t tick_skip, bool bui
 
     const EventCountersSoA counters = event_buffers_.view();
     launch_snapshot_pre_step(
+        sim_ctx_->GetBallState(),
+        sim_ctx_->GetCarState(),
         sim_ctx_->GetGameEventCarEvents(),
         counters,
-        total_cars_,
+        config_.num_envs,
+        config_.cars_per_env,
         stream);
 
     for (uint32_t t = 0; t < effective_tick_skip; ++t) {
         sim_ctx_->Step(0, parsed_actions_.data());
     }
 
-    launch_compute_deltas_and_terminals(
+    launch_compute_deltas_and_terminals_device(
         sim_ctx_->GetArenaState(),
+        sim_ctx_->GetCarState(),
         sim_ctx_->GetGameEventCarEvents(),
         counters,
-        config_.terminal_config,
+        d_terminal_config_.data(),
+        d_reward_config_.data(),
         config_.num_envs,
         config_.cars_per_env,
         effective_tick_skip,
@@ -209,12 +340,12 @@ void GpuEnvSet::step_core(const int32_t* d_actions, uint32_t tick_skip, bool bui
         reset_mask_.data(),
         stream);
 
-    launch_compute_rewards_fused(
+    launch_compute_rewards_fused_device(
         sim_ctx_->GetArenaState(),
         sim_ctx_->GetBallState(),
         sim_ctx_->GetCarState(),
         counters,
-        config_.reward_config,
+        d_reward_config_.data(),
         config_.num_envs,
         config_.cars_per_env,
         rewards_.data(),
@@ -249,12 +380,16 @@ void GpuEnvSet::reset_masked(const uint8_t* d_mask) {
     sim_ctx_->ResetEnvironmentsMasked(mask);
 
     if (config_.state_setter_mode != StateSetterMode::KickoffState) {
+        const ReplayDeviceView replay_view =
+            replay_setter_ ? replay_setter_->device_view() : ReplayDeviceView{};
         launch_apply_state_setter(
             *sim_ctx_,
             config_.state_setter_mode,
             config_.random_state_config,
             mask,
             rng_states_.data(),
+            d_mutator_weights_.data(),
+            replay_view,
             config_.num_envs,
             config_.cars_per_env,
             stream);

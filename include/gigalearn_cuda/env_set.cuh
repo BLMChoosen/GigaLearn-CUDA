@@ -3,6 +3,7 @@
 #include "gigalearn_cuda/action_parser.cuh"
 #include "gigalearn_cuda/common.cuh"
 #include "gigalearn_cuda/obs_builder.cuh"
+#include "gigalearn_cuda/replay_setter.cuh"
 #include "gigalearn_cuda/state_setter.cuh"
 #include "gigalearn_cuda/terminal_reward.cuh"
 
@@ -10,6 +11,7 @@
 #include <rocketsim_cuda/sim_context.cuh>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 
 namespace gigalearn_cuda {
@@ -19,9 +21,13 @@ struct GpuEnvSetConfig {
     uint32_t cars_per_env = 2;
     uint32_t default_tick_skip = 8;
     uint64_t seed = 42ULL;
+    int device_id = 0;
     ObsConfig obs_config{};
     StateSetterMode state_setter_mode = StateSetterMode::KickoffState;
     RandomStateConfig random_state_config{};
+    MutatorWeights mutator_weights{};
+    std::filesystem::path replay_path{};
+    ReplayBucketWeights replay_bucket_weights{};
     TerminalConfig terminal_config{};
     RewardConfig reward_config{};
 };
@@ -43,6 +49,17 @@ public:
     void step_and_reset(const int32_t* d_actions, uint32_t tick_skip = 0);
     void step_and_reset_graphed(const int32_t* d_actions, uint32_t tick_skip = 0);
     void invalidate_cuda_graph() noexcept;
+
+    // Runtime configuration mutators (CUDA Graph safe for weight/config updates)
+    void set_state_setter_mode(StateSetterMode mode);
+    void set_mutator_weights(const MutatorWeights& weights);
+    void set_replay_bucket_weights(const ReplayBucketWeights& weights);
+    void set_reward_config(const RewardConfig& cfg);
+    void set_terminal_config(const TerminalConfig& cfg);
+
+    [[nodiscard]] bool replay_loaded() const noexcept;
+    [[nodiscard]] int device_id() const noexcept { return device_index_; }
+    [[nodiscard]] int device_index() const noexcept { return device_index_; }
 
     [[nodiscard]] float* obs() noexcept { return obs_.data(); }
     [[nodiscard]] const float* obs() const noexcept { return obs_.data(); }
@@ -80,13 +97,31 @@ public:
     [[nodiscard]] const uint32_t* delta_assists() const noexcept {
         return event_buffers_.delta_assists.data();
     }
+    [[nodiscard]] const uint32_t* delta_demos() const noexcept {
+        return event_buffers_.delta_demos.data();
+    }
+    [[nodiscard]] EventCountersSoA event_counters() noexcept {
+        return event_buffers_.view();
+    }
     [[nodiscard]] const uint8_t* is_goal() const noexcept {
         return sim_ctx_->GetArenaState().is_goal;
     }
     [[nodiscard]] const uint8_t* scoring_team() const noexcept {
         return sim_ctx_->GetArenaState().scoring_team;
     }
-    [[nodiscard]] int device_index() const noexcept { return device_index_; }
+
+    [[nodiscard]] const float* d_mutator_weights() const noexcept {
+        return d_mutator_weights_.data();
+    }
+    [[nodiscard]] const RewardConfig* d_reward_config() const noexcept {
+        return d_reward_config_.data();
+    }
+    [[nodiscard]] const TerminalConfig* d_terminal_config() const noexcept {
+        return d_terminal_config_.data();
+    }
+    [[nodiscard]] const ReplayStateSetter* replay_setter() const noexcept {
+        return replay_setter_.get();
+    }
 
     [[nodiscard]] curandStatePhilox4_32_10_t* rng_states() noexcept { return rng_states_.data(); }
     [[nodiscard]] const curandStatePhilox4_32_10_t* rng_states() const noexcept {
@@ -110,7 +145,7 @@ public:
 
 private:
     // ADR-003: stream_ MUST be declared first so it is destroyed LAST after
-    // sim_ctx_ and all DeviceBuffer allocations.
+    // sim_ctx_, replay_setter_, and all DeviceBuffer allocations.
     CudaStream stream_;
     GpuEnvSetConfig config_{};
     int device_index_ = 0;
@@ -118,6 +153,7 @@ private:
     uint32_t obs_dim_ = 0;
 
     std::unique_ptr<rocketsim_cuda::SimContext> sim_ctx_;
+    std::unique_ptr<ReplayStateSetter> replay_setter_;
 
     DeviceBuffer<float> obs_;
     DeviceBuffer<uint8_t> action_masks_;
@@ -128,8 +164,11 @@ private:
     DeviceBuffer<uint8_t> reset_mask_;
     DeviceBuffer<curandStatePhilox4_32_10_t> rng_states_;
     DeviceEventBuffers event_buffers_;
+    DeviceBuffer<float> d_mutator_weights_;
+    DeviceBuffer<RewardConfig> d_reward_config_;
+    DeviceBuffer<TerminalConfig> d_terminal_config_;
 
-    // ADR-003: Destroyed BEFORE DeviceBuffers, sim_ctx_, and stream_.
+    // ADR-003: Destroyed BEFORE DeviceBuffers, replay_setter_, sim_ctx_, and stream_.
     CudaGraphHandle step_graph_;
     const int32_t* captured_actions_ptr_ = nullptr;
     uint32_t captured_tick_skip_ = 0;

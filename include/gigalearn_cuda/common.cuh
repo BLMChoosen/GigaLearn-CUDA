@@ -95,6 +95,11 @@ public:
         GIGALEARN_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
     }
 
+    explicit CudaStream(int device_id) {
+        GIGALEARN_CUDA_CHECK(cudaSetDevice(device_id));
+        GIGALEARN_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    }
+
     ~CudaStream() noexcept {
         reset();
     }
