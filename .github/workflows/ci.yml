@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_gpu_suite:
+        description: "Run the self-hosted Windows GPU full-suite job (requires RTX sm_120 GPU, sibling RocketSim, and C:\\libtorch-cu134)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Hosted Windows compile-only validation (no GPU / no RocketSim / no LibTorch)
+  #
+  # Standard GitHub-hosted runners (windows-2022) do NOT have:
+  #   - An NVIDIA GPU or driver (so running gigalearn_cuda_smoke via ctest fails
+  #     in probe_runtime(); compile-only validation is performed here instead)
+  #   - The sibling ../RocketSim repository checkout (disables GpuEnvSet,
+  #     gigalearn_cuda_parity, gigalearn_cuda_vis_test, and gigalearn_cuda_bench)
+  #   - Standalone LibTorch 2.16.0+cu134 at C:\libtorch-cu134 (disables
+  #     gigalearn_cuda_torch, gigalearn_cuda_train, and gigalearn_cuda_torch_test)
+  #   - CUDA Toolkit preinstalled (installed below via Jimver/cuda-toolkit)
+  #
+  # Note: The audited workstation uses CUDA 13.4; Jimver/cuda-toolkit installs
+  # CUDA 13.2.0 here for hosted syntax/NVCC/MSVC C++20 verification targeting sm_120.
+  # ---------------------------------------------------------------------------
+  build-core-no-torch:
+    name: Build Core (Hosted Windows, No GPU/RocketSim/Torch)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout GigaLearn-CUDA
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Install Ninja
+        shell: powershell
+        run: choco install ninja -y --no-progress
+
+      - name: Install CUDA Toolkit (nvcc + cudart)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "13.2.0"
+          method: "network"
+          sub-packages: '["nvcc", "cudart"]'
+
+      - name: Configure Core (GIGALEARN_ROCKETSIM_MODE=OFF, GIGALEARN_ENABLE_TORCH=OFF)
+        shell: powershell
+        run: |
+          cmake -S . -B build/ci-core -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_ARCHITECTURES=120 `
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" `
+            -DGIGALEARN_ROCKETSIM_MODE=OFF `
+            -DGIGALEARN_ENABLE_TORCH=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build gigalearn_cuda_core and gigalearn_cuda_smoke (compile-only; execution requires NVIDIA GPU)
+        shell: powershell
+        run: |
+          cmake --build build/ci-core --target gigalearn_cuda_core gigalearn_cuda_smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Self-Hosted Windows GPU Full Suite (both CMake presets + CTest)
+  #
+  # Triggered via workflow_dispatch (run_gpu_suite=true) or when repository
+  # variable ENABLE_SELF_HOSTED_GPU_CI == 'true'.
+  #
+  # Runner Prerequisites:
+  #   - NVIDIA GPU with sm_120 (RTX 5060) + compatible NVIDIA driver
+  #   - CUDA Toolkit 13.4 + VS Build Tools 18.9.2 (cl.exe 19.51) + CMake 4.4.3 + Ninja 1.13.2
+  #   - Sibling RocketSim-CUDA checkout at ..\RocketSim (with Python >= 3.9 + nanobind)
+  #     -> Required for GpuEnvSet, gigalearn_cuda_parity, gigalearn_cuda_vis_test,
+  #        gigalearn_cuda_bench, and gigalearn_cuda_train
+  #   - Standalone LibTorch 2.16.0+cu134 extracted to C:\libtorch-cu134
+  #     -> Required for win-x64-ninja-release-torch (gigalearn_cuda_torch,
+  #        gigalearn_cuda_train, and gigalearn_cuda_torch_test)
+  # ---------------------------------------------------------------------------
+  gpu-full-suite:
+    name: Full GPU Suite (win-x64-ninja-release + torch)
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_gpu_suite) || vars.ENABLE_SELF_HOSTED_GPU_CI == 'true' }}
+    runs-on: [self-hosted, windows, x64, gpu]
+    steps:
+      - name: Checkout GigaLearn-CUDA
+        uses: actions/checkout@v4
+
+      - name: Build and Test win-x64-ninja-release (TORCH=OFF, requires NVIDIA GPU + sibling RocketSim)
+        shell: powershell
+        run: |
+          Import-Module "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools" -SkipAutomaticLocation -DevCmdArguments "-arch=amd64 -host_arch=amd64"
+          cmake --preset win-x64-ninja-release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build --preset win-x64-ninja-release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --preset win-x64-ninja-release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and Test win-x64-ninja-release-torch (TORCH=ON, requires NVIDIA GPU + sibling RocketSim + C:\libtorch-cu134)
+        shell: powershell
+        run: |
+          Import-Module "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools" -SkipAutomaticLocation -DevCmdArguments "-arch=amd64 -host_arch=amd64"
+          cmake --preset win-x64-ninja-release-torch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build --preset win-x64-ninja-release-torch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --preset win-x64-ninja-release-torch --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

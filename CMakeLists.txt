@@ -4,7 +4,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
     set(CMAKE_CUDA_ARCHITECTURES "120" CACHE STRING "CUDA architectures")
 endif()
 
-project(GigaLearn-CUDA VERSION 0.1.0 LANGUAGES CXX CUDA)
+project(GigaLearn-CUDA VERSION 1.0.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -120,8 +120,12 @@ if(_gigalearn_has_rocketsim EQUAL 1)
             src/state_setter.cu
             src/terminal_reward.cu
             src/env_set.cu
+            src/rocketsimvis_sender.cpp
     )
     target_link_libraries(gigalearn_cuda_core PUBLIC RocketSim::CUDA)
+    if(WIN32)
+        target_link_libraries(gigalearn_cuda_core PUBLIC ws2_32)
+    endif()
 endif()
 
 set(_gigalearn_has_torch 0)
@@ -227,6 +231,7 @@ if(GIGALEARN_ENABLE_TORCH AND _gigalearn_has_rocketsim EQUAL 1)
         src/gae.cpp
         src/welford_stat.cpp
         src/ppo_learner.cpp
+        src/policy_version_manager.cpp
         src/learner.cpp
     )
     add_library(GigaLearn::Torch ALIAS gigalearn_cuda_torch)
@@ -296,6 +301,21 @@ if(GIGALEARN_BUILD_TESTS)
             )
         endif()
         add_test(NAME gigalearn_cuda_parity COMMAND gigalearn_cuda_parity)
+
+        add_executable(gigalearn_cuda_vis_test
+            tests/test_vis_sender.cpp
+        )
+        target_link_libraries(gigalearn_cuda_vis_test
+            PRIVATE
+                GigaLearn::CUDA
+        )
+        if(MSVC)
+            target_compile_options(gigalearn_cuda_vis_test
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
+            )
+        endif()
+        add_test(NAME gigalearn_cuda_vis_test COMMAND gigalearn_cuda_vis_test)
 
         if(GIGALEARN_ENABLE_TORCH)
             add_executable(gigalearn_cuda_torch_test
