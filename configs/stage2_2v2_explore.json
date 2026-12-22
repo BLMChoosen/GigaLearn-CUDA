@@ -1,0 +1,85 @@
+{
+  "version": 2,
+  "structural": {
+    "mode": "2v2",
+    "num_envs": 64,
+    "rollout_steps": 16,
+    "hidden_dim": 1024,
+    "num_layers": 4,
+    "layer_norm": true
+  },
+  "mutator_weights": {
+    "kickoff": 0.06,
+    "fuzzed_kickoff": 0.03,
+    "random": 0.03,
+    "shot_striker": 0.05,
+    "save_defense": 0.03,
+    "aerial": 0.15,
+    "air_dribble": 0.12,
+    "double_tap": 0.08,
+    "wall_play": 0.05,
+    "replay": 0.05,
+    "wall_air_dribble": 0.12,
+    "backboard_double_tap": 0.13,
+    "hood_flick_musty": 0.10
+  },
+  "replay_bucket_weights": {
+    "ground": 0.10,
+    "aerial": 0.40,
+    "wall": 0.25,
+    "save": 0.10,
+    "pre_goal": 0.15
+  },
+  "reward_weights": {
+    "goal": 10.0,
+    "concede_scale": -1.0,
+    "touch": 1.0,
+    "shot": 0.0,
+    "save": 0.0,
+    "assist": 0.0,
+    "velocity_ball_to_goal": 0.5,
+    "velocity_player_to_ball": 0.1,
+    "align_ball_goal": 0.0,
+    "air_touch": 0.3,
+    "air_dribble": 0.2,
+    "ball_speed": 0.05,
+    "boost_pickup": 0.05,
+    "save_boost": 0.0,
+    "demo": 0.0,
+    "demoed_scale": 0.0,
+    "flip_reset": 0.2,
+    "double_tap": 0.2,
+    "double_tap_goal": 0.5,
+    "musty_flick": 0.2,
+    "mechanical_goal": 0.5,
+    "air_time": 0.02,
+    "zero_sum": true,
+    "team_spirit": 0.2,
+    "opponent_scale": 1.0
+  },
+  "penalty_weights": {
+    "spin_without_touch": 0.02
+  },
+  "ppo": {
+    "lr": 3e-4,
+    "policy_lr": 1e-5,
+    "critic_lr": 3e-4,
+    "shared_head_lr": 1e-5,
+    "ent_coef": 0.01,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_range": 0.2,
+    "epochs": 3,
+    "minibatch_size": 16384,
+    "vf_coef": 0.5,
+    "max_grad_norm": 0.5
+  },
+  "self_play": {
+    "chance": 0.25,
+    "snapshot_interval": 500000,
+    "timeout_seconds": 300.0,
+    "no_touch_timeout": 0.0,
+    "pool_fraction": 0.0,
+    "pool_sampling": "uniform"
+  }
+}

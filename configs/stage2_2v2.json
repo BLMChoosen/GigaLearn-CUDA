@@ -47,9 +47,18 @@
     "save_boost": 0.0,
     "demo": 0.0,
     "demoed_scale": 0.0,
+    "flip_reset": 0.5,
+    "double_tap": 0.5,
+    "double_tap_goal": 1.0,
+    "musty_flick": 0.5,
+    "mechanical_goal": 1.0,
+    "air_time": 0.05,
     "zero_sum": true,
     "team_spirit": 0.2,
     "opponent_scale": 1.0
+  },
+  "penalty_weights": {
+    "spin_without_touch": 0.05
   },
   "ppo": {
     "lr": 3e-4,
@@ -69,6 +78,8 @@
     "chance": 0.25,
     "snapshot_interval": 500000,
     "timeout_seconds": 300.0,
-    "no_touch_timeout": 0.0
+    "no_touch_timeout": 0.0,
+    "pool_fraction": 0.0,
+    "pool_sampling": "uniform"
   }
 }
