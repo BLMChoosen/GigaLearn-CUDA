@@ -76,6 +76,7 @@ struct GuardEvalResult {
     uint32_t wins = 0;
     uint32_t losses = 0;
     uint32_t draws = 0;
+    uint64_t steps_executed = 0; // guard env step() calls (outer loop iterations)
     float win_rate = 0.0f;
     double air_dribble_per_min = 0.0;
     double flip_reset_per_min = 0.0;
@@ -83,6 +84,10 @@ struct GuardEvalResult {
     double musty_per_min = 0.0;
     double mechanical_goal_pct = 0.0;
     double freestyle_score = 0.0;
+    uint64_t touches = 0;          // sum of delta_touches across all guard env steps
+    uint64_t aerial_touches = 0;   // touches while ball z >= 250 uu
+    double touches_per_min = 0.0;  // touches / sim_minutes
+    double aerial_touch_pct = 0.0; // 100 * aerial_touches / touches (0 if no touches)
     MechanicEventCounters counters{};
 };
 

@@ -211,3 +211,128 @@ The full LLM prompt, response schema, allowed parameters and prohibited actions 
 Create with `tools/prepare_replays.py` (`--generate-synthetic N` for tests, `.npy`/`.npz`, or raw
 `.replay` through `rrrocket` when `RRROCKET=/path/to/rrrocket` or `rrrocket` is on `PATH`, or
 `carball` if installed).
+
+---
+
+## Phase 5B — Imitation CLI (`--init-policy-weights`, `--eval-only`, `--eval-report`) & Stage 2 Templates
+
+These options connect the Stage 1 BC checkpoint (`.npz` policy bundle) to the native trainer and
+support deterministic evaluation before PPO updates begin. Format details live in
+[`PHASE5B_IMITATION.md`](PHASE5B_IMITATION.md) and [`tools/imit/contracts.py`](../tools/imit/contracts.py).
+
+### CLI flags
+
+| CLI flag | Default | Description |
+| :--- | :--- | :--- |
+| `--init-policy-weights <path.npz>` | off | Load policy weights (and optional `shared_head.*`) from an uncompressed `.npz` policy bundle before training. **Mutually exclusive with `--resume`**: passing both is rejected with an error. Validated against the active model topology; a mismatch fails with a clear message before any weight is loaded. |
+| `--eval-only` | off | Run deterministic guard evaluation only: **no PPO updates**, no optimizer steps, no checkpoint mutation. Requires `--guard-eval` (rejected otherwise); uses the same fixed-seed isolated guard environment, anchor policy, deterministic argmax inference, and team balancing as normal guard eval. Intended to evaluate a BC policy via `--init-policy-weights` or a loaded checkpoint. |
+| `--eval-report <path>` | off | Write the `--eval-only` evaluation summary as JSON to `<path>` (in addition to the console summary). |
+
+`--init-policy-weights` **metadata validation** (`read_policy_npz`, see
+[`PHASE5B_IMITATION.md`](PHASE5B_IMITATION.md#35-policy-npz-bundle-bc-export--c-init-policy-weights--rlbot-bridge)):
+
+- `format == "gigalearn-cuda-policy-npz"` and `version == 1`.
+- `obs_dim` equals `51 + 19*C` for the active `--mode` (`89` 1v1, `127` 2v2, `165` 3v3, `70` 1v0).
+- `num_actions == 90`.
+- `policy_layer_sizes` matches the active policy topology's **hidden layer widths** (the same list
+  as `--hidden-dims` or `--hidden-dim`/`--layers`, e.g. `[1024, 1024, 512, 512]`); input
+  (`obs_dim`) and output (`num_actions`) widths are validated via their own metadata fields, not
+  included in `policy_layer_sizes`.
+- `activation` matches `--activation` (`relu|leaky_relu|tanh|sigmoid|silu|gelu`).
+- `layer_norm` (or alias `add_layer_norm`) matches `--layer-norm` / `--no-layer-norm`, `residual`
+  matches `--residual`, and `shared_head` matches `--shared-head` (plus optional
+  `shared_head_layers` if enabled, and presence/absence of `shared_head.*` arrays). Optional
+  `add_output_layer` defaults to `true` and must be `true` (a policy output layer is required).
+- `normalize_obs` defaults to `false`; `normalize_obs=true` is rejected by
+  `--init-policy-weights` (observation-normalization statistics are not injected; export BC
+  policies with `normalize_obs=false`). Optional `mode` must match the active trainer `--mode`.
+- Weight keys and shapes (`policy.*`, optional `shared_head.*`) must match the C++ `Sequential` /
+  `ResidualBlock` layout (residual blocks use `N.linear.*` / `N.layer_norm.*` keys). No partial or
+  silent remapping is performed.
+
+Example (BC warm-start with Stage 2 curriculum and policy freeze):
+
+```bash
+gigalearn_cuda_train --mode 1v1 --num-envs 1024 --rollout-steps 64 \
+  --hidden-dims 1024,1024,512,512 --activation silu --layer-norm --residual \
+  --config runs/stage2_1v1/config.json \
+  --init-policy-weights bc_ckpt/policy.npz \
+  --freeze-policy-updates 50 --policy-lr 1e-5 --critic-lr 3e-4 \
+  --guard-eval --guard-interval 25 --guard-episodes 100 \
+  --save runs/stage2_1v1/ckpt --metrics-file runs/stage2_1v1/metrics.jsonl
+```
+
+Example (simulator evaluation of the BC policy, no updates):
+
+```bash
+gigalearn_cuda_train --mode 1v1 --num-envs 128 --rollout-steps 16 --total-steps 4096 \
+  --hidden-dims 1024,1024,512,512 --activation silu --layer-norm --residual \
+  --eval-only --guard-eval --guard-episodes 16 \
+  --init-policy-weights bc_ckpt/policy.npz --eval-report runs/eval_bc.json
+```
+
+After the first Stage 2 checkpoint is written, `--resume runs/stage2_1v1/ckpt` continues normally
+and must not be combined with `--init-policy-weights`.
+
+### `--eval-only --eval-report` JSON fields
+
+`--eval-report` requires `--eval-only` (rejected otherwise). The report is written atomically with
+the exact fields below; non-finite numeric metrics are written as `null` and increment `nan_count`
+(and `run_eval_only` throws if `nan_count > 0` after writing the report):
+
+| Field | Meaning |
+| :--- | :--- |
+| `mode`, `obs_dim`, `num_actions` | Trainer mode/observation/action dimensions |
+| `eval_episodes`, `guard_episodes`, `guard_evaluated` | Completed guard episodes (`guard_evaluated: true`) |
+| `guard_winrate` | `(wins + 0.5*draws) / guard_episodes` |
+| `guard_wins`, `guard_losses`, `guard_draws` | Episode outcome counts |
+| `guard_freestyle_score` | Weighted mean of the four guard rates + `1.0 * (guard_mechanical_goal_pct/100)` (defaults) |
+| `guard_air_dribble_per_min`, `guard_flip_reset_per_min`, `guard_double_tap_per_min`, `guard_musty_per_min` | Guard event rates per simulated minute (`events / sim_minutes`) |
+| `guard_mechanical_goal_pct` | `100 * mechanical_goals / total_goals` (0 if no goals) |
+| `air_time_pct`, `spin_without_touch_pct` | Airborne / airborne-spinning-without-touch agent-step percentages over the evaluation window |
+| `touches`, `aerial_touches`, `touches_per_min`, `aerial_touch_pct` | Sum of `delta_touches` over the evaluation window; touches while ball `z >= 250`; `touches / sim_minutes`; `100 * aerial_touches / touches` (0 if no touches) |
+| `air_dribble_events`, `flip_reset_events`, `double_tap_events`, `double_tap_goals`, `musty_flick_events`, `mechanical_goals` | Raw detector event counters over the evaluation window |
+| `air_steps`, `spin_without_touch_steps`, `total_agent_steps`, `total_goals`, `steps_executed` | Raw detector/step denominators |
+| `nan_count`, `nan_free` | Non-finite metric count (`0`/`true` required for a clean gate) |
+| `vram_allocated_mb`, `vram_driver_used_mb` | Torch-allocated and driver-used VRAM (MiB) |
+| `policy_layers`, `critic_layers`, `shared_head_layers` | Active hidden layer widths (`[]` for no shared head) |
+| `activation`, `layer_norm`, `residual`, `shared_head`, `normalize_obs` | Active topology/eval flags |
+
+`--eval-only --guard-eval` runs deterministic argmax inference on the isolated guard env; it never
+modifies policy weights, optimizer state, or checkpoints. Guard formulas/determinism are identical
+to the guard-eval section above. The console prints a one-line summary (`eval-only | guard_winrate=...
+| guard_freestyle=... | ... | nan_count=... | vram_mb=...`).
+
+### Stage 2 config templates (`configs/stage2_1v1.json`, `configs/stage2_2v2.json`)
+
+Stage 2 handoff templates use the 13 Phase 5A mutators with a **setup-heavy 60/40-design
+curriculum** (the shipped JSON files are authoritative; copy them into the run directory and tune
+dynamic keys via the supervisor within the clamp ranges above). Shipped weights:
+
+```json
+{
+  "version": 2,
+  "mutator_weights": {
+    "kickoff": 0.10, "fuzzed_kickoff": 0.05, "random": 0.05, "shot_striker": 0.08,
+    "save_defense": 0.04, "aerial": 0.10, "air_dribble": 0.10, "double_tap": 0.05,
+    "wall_play": 0.05, "replay": 0.08,
+    "wall_air_dribble": 0.10, "backboard_double_tap": 0.10, "hood_flick_musty": 0.10
+  },
+  "replay_bucket_weights": {"ground": 0.15, "aerial": 0.35, "wall": 0.20, "save": 0.15, "pre_goal": 0.15},
+  "ppo": {"lr": 3e-4, "policy_lr": 1e-5, "critic_lr": 3e-4, "shared_head_lr": 1e-5}
+}
+```
+
+- **Setups (sum 0.60):** `aerial 0.10`, `air_dribble 0.10`, `double_tap 0.05`,
+  `wall_play 0.05`, `wall_air_dribble 0.10`, `backboard_double_tap 0.10`, `hood_flick_musty 0.10`.
+- **Normal (sum 0.40):** `kickoff 0.10`, `fuzzed_kickoff 0.05`, `random 0.05`, `shot_striker 0.08`,
+  `save_defense 0.04`, `replay 0.08`.
+- The templates also carry the Phase 5A reward weights (`goal 10`, `touch 1`,
+  `velocity_ball_to_goal 0.5`, `velocity_player_to_ball 0.1`, `air_touch 0.3`, `air_dribble 0.2`,
+  `ball_speed 0.05`, `boost_pickup 0.05`, `zero_sum true`, `team_spirit 0.2`), PPO settings, and
+  self-play defaults; `structural` blocks document 1v1 (`num_envs 128`, `rollout_steps 16`) vs 2v2
+  (`num_envs 64`, `rollout_steps 16`).
+- Pair with `--state-setter weighted --replay-file <curated GLR1>`, `--config`, the topology flags
+  matching the BC `.npz`, `--init-policy-weights`, `--freeze-policy-updates`, separate LRs
+  (`--policy-lr 1e-5 --critic-lr 3e-4`), `--guard-eval`, and the existing `tools/supervisor.py`.
+  Full runbook: [PHASE5B_RUNBOOK.md](PHASE5B_RUNBOOK.md).

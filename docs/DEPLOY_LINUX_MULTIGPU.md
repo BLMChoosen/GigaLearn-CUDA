@@ -97,6 +97,28 @@ Useful flags: `--skip-apt`, `--skip-cuda`, `--skip-libtorch`, `--skip-rrrocket`,
 target architecture with `CMAKE_CUDA_ARCHITECTURES` if the presets' default `sm_89` does not match
 the GPU.
 
+### Phase 5B imitation / offline training environment
+
+For the Phase 5B replay-dataset / inverse-dynamics / BC Stage 1 pipeline on the server, add
+`--with-imitation` to the same script:
+
+```bash
+./tools/setup_linux_server.sh --skip-apt --skip-cuda --with-imitation
+# Optional Torch GPU wheel in the isolated venv (not installed by default):
+./tools/setup_linux_server.sh --skip-apt --skip-cuda --with-imitation \
+  --torch-wheel "torch==<version>+<cuda-tag>" \
+  --torch-index-url "https://download.pytorch.org/whl/<cuda-tag>"
+```
+
+`--with-imitation` verifies the `~/.venvs/gigalearn` venv (`numpy`, `pytest`, `rrrocket`), prints
+versions, checks free disk (`--min-disk-gb N`, default 50; warning only) and RAM, and installs
+PyTorch only when `--torch-wheel` / `--torch-index-url` (or `IMIT_TORCH_SPEC` /
+`IMIT_TORCH_INDEX_URL`) is provided. Keep the Python/PyTorch venv isolated from the C++ LibTorch
+(`~/libtorch-cu134`, never link the CUDA 12.8/13.x wheel into the CUDA 13.4 native build). Disk
+sizing, worker/RAM guidance, exact dry-run/full commands and Gate 5B-1/5B-2 checklists are in
+[`docs/PHASE5B_RUNBOOK.md`](PHASE5B_RUNBOOK.md); formats/obs contract/gate are in
+[`docs/PHASE5B_IMITATION.md`](PHASE5B_IMITATION.md).
+
 ## 5. Configure, build, and test manually
 
 ```bash

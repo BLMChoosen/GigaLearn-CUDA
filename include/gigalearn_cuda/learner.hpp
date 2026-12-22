@@ -37,6 +37,9 @@ struct LearnerConfig {
     double render_fps = 15.0;
     std::filesystem::path save_path{};
     std::filesystem::path resume_path{};
+    // Phase 5B: BC/IL policy bundle loaded before PPO training or guard eval.
+    // Mutually exclusive with resume_path (checked in the Learner constructor).
+    std::filesystem::path init_policy_weights{};
     std::filesystem::path config_path{};
     std::filesystem::path metrics_path{};
     uint64_t save_interval_updates = 50;
@@ -46,6 +49,10 @@ struct LearnerConfig {
     int64_t log_interval_updates = 1;
     int64_t freeze_policy_updates = 0;
     GuardEvalConfig guard_eval{};
+    // Phase 5B: deterministic guard evaluation only (no PPO updates); requires
+    // guard_eval.enabled. eval_report_path optionally receives the eval JSON.
+    bool eval_only = false;
+    std::filesystem::path eval_report_path{};
 };
 
 struct TrainSummary {
@@ -126,6 +133,7 @@ public:
 private:
     void apply_dynamic_config_runtime(const DynamicConfig& dyn, bool update_env_set);
     void poll_and_apply_dynamic_updates(cudaStream_t stream);
+    TrainSummary run_eval_only();
 
     LearnerConfig config_{};
 

@@ -738,6 +738,14 @@ Learner::Learner(LearnerConfig config)
     if (config_.freeze_policy_updates < 0) {
         throw std::invalid_argument("Learner: freeze_policy_updates must be >= 0");
     }
+    if (config_.eval_only && !config_.guard_eval.enabled) {
+        throw std::invalid_argument("--eval-only requires --guard-eval");
+    }
+    if (!config_.init_policy_weights.empty() && !config_.resume_path.empty()) {
+        throw std::invalid_argument(
+            "--init-policy-weights and --resume are mutually exclusive; "
+            "pass only one of them");
+    }
     if (config_.log_interval_updates <= 0) {
         throw std::invalid_argument("Learner: log_interval_updates must be > 0");
     }
@@ -865,6 +873,18 @@ Learner::Learner(LearnerConfig config)
         num_actions,
         config_.ppo,
         env_view_->device());
+
+    // Phase 5B: load BC/IL policy (+ shared_head) weights before the guard
+    // anchor clone, frozen-opponent clone and optional resume logic so the
+    // initial anchor and all downstream snapshots see the imported weights.
+    if (!config_.init_policy_weights.empty()) {
+        (void)load_policy_weights_npz(
+            config_.init_policy_weights,
+            ppo_->models(),
+            obs_dim,
+            num_actions,
+            config_.mode);
+    }
 
     if (use_policy_versions) {
         policy_version_manager_ = std::make_unique<PolicyVersionManager>(
@@ -1220,17 +1240,19 @@ void Learner::load_checkpoint(const std::filesystem::path& folder) {
     const int64_t min_batch_size = config_.policy_versions.train_against_old
         ? (full_batch_size / 2)
         : full_batch_size;
-    if (state.global_steps >= config_.total_steps) {
-        throw std::invalid_argument(
-            "--total-steps (" + std::to_string(config_.total_steps) +
-            ") must exceed resumed global_steps (" + std::to_string(state.global_steps) + ")");
-    }
-    const int64_t remaining_steps = config_.total_steps - state.global_steps;
-    if (remaining_steps < min_batch_size) {
-        throw std::invalid_argument(
-            "Remaining steps (" + std::to_string(remaining_steps) +
-            ") must be >= batch_size (" + std::to_string(min_batch_size) +
-            ") to execute at least one resumed update");
+    if (!config_.eval_only) {
+        if (state.global_steps >= config_.total_steps) {
+            throw std::invalid_argument(
+                "--total-steps (" + std::to_string(config_.total_steps) +
+                ") must exceed resumed global_steps (" + std::to_string(state.global_steps) + ")");
+        }
+        const int64_t remaining_steps = config_.total_steps - state.global_steps;
+        if (remaining_steps < min_batch_size) {
+            throw std::invalid_argument(
+                "Remaining steps (" + std::to_string(remaining_steps) +
+                ") must be >= batch_size (" + std::to_string(min_batch_size) +
+                ") to execute at least one resumed update");
+        }
     }
 
     c10::cuda::CUDAStreamGuard stream_guard(env_view_->cuda_stream());
@@ -1348,8 +1370,258 @@ void Learner::rollback_to_checkpoint(const std::filesystem::path& folder) {
     }
 }
 
+TrainSummary Learner::run_eval_only() {
+    const bool is_rank0 = (distributed_.rank() == 0);
+    if (!is_rank0) {
+        // Non-rank0 processes already constructed their env/models and completed
+        // constructor-time collectives; guard evaluation is rank-0 local only.
+        TrainSummary summary{};
+        summary.updates = 0;
+        summary.active_config_version = active_config_version_;
+        return summary;
+    }
+
+    if (!config_.guard_eval.enabled) {
+        throw std::invalid_argument("--eval-only requires --guard-eval");
+    }
+    if (!policy_version_manager_) {
+        throw std::runtime_error(
+            "Learner::run_eval_only: PolicyVersionManager is not initialized");
+    }
+
+    c10::cuda::CUDAStreamGuard stream_guard(env_view_->cuda_stream());
+    const GuardEvalResult guard_result = policy_version_manager_->run_guard_eval(
+        ppo_->models(),
+        obs_stat_.get(),
+        config_.ppo.policy_temperature,
+        config_.min_obs_std,
+        config_.max_obs_mean_range);
+    if (!guard_result.ran) {
+        throw std::runtime_error("Learner::run_eval_only: guard evaluation did not run");
+    }
+
+    const MechanicEventCounters& c = guard_result.counters;
+    const double air_time_pct = c.total_agent_steps > 0U
+        ? 100.0 * static_cast<double>(c.air_steps) /
+              static_cast<double>(c.total_agent_steps)
+        : 0.0;
+    const double spin_without_touch_pct = c.total_agent_steps > 0U
+        ? 100.0 * static_cast<double>(c.spin_without_touch_steps) /
+              static_cast<double>(c.total_agent_steps)
+        : 0.0;
+
+    int64_t nan_count = 0;
+    auto check_finite = [&nan_count](double v) {
+        if (!std::isfinite(v)) {
+            ++nan_count;
+        }
+    };
+    check_finite(static_cast<double>(guard_result.win_rate));
+    check_finite(guard_result.air_dribble_per_min);
+    check_finite(guard_result.flip_reset_per_min);
+    check_finite(guard_result.double_tap_per_min);
+    check_finite(guard_result.musty_per_min);
+    check_finite(guard_result.mechanical_goal_pct);
+    check_finite(guard_result.freestyle_score);
+    check_finite(guard_result.touches_per_min);
+    check_finite(guard_result.aerial_touch_pct);
+    check_finite(air_time_pct);
+    check_finite(spin_without_touch_pct);
+
+    const auto alloc_stats = c10::cuda::CUDACachingAllocator::getDeviceStats(
+        static_cast<c10::DeviceIndex>(env_set_->device_index()));
+    const double vram_allocated_mb =
+        static_cast<double>(alloc_stats.allocated_bytes[static_cast<size_t>(
+            c10::CachingAllocator::StatType::AGGREGATE)].current) /
+        (1024.0 * 1024.0);
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    GIGALEARN_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const double vram_driver_used_mb =
+        static_cast<double>(total_bytes - free_bytes) / (1024.0 * 1024.0);
+    check_finite(vram_allocated_mb);
+    check_finite(vram_driver_used_mb);
+
+    TrainSummary summary{};
+    summary.updates = 0;
+    summary.global_steps = global_steps_;
+    summary.env_steps = env_steps_;
+    summary.total_touches = total_touches_;
+    summary.total_goals = total_goals_;
+    summary.vram_allocated_mb = vram_allocated_mb;
+    summary.vram_driver_used_mb = vram_driver_used_mb;
+    summary.nan_count = nan_count;
+    summary.active_config_version = active_config_version_;
+    summary.elo_rating = policy_version_manager_->current_elo();
+    summary.has_guard = true;
+    summary.guard_winrate = guard_result.win_rate;
+    summary.guard_freestyle_score = guard_result.freestyle_score;
+    summary.guard_episodes = guard_result.episodes;
+    summary.guard_eval_ran = true;
+
+    // Concise key=value summary line.
+    std::printf(
+        "eval-only | guard_winrate=%.4f | guard_freestyle=%.4f | guard_episodes=%u | "
+        "guard_air_dribble_per_min=%.4f | guard_flip_reset_per_min=%.4f | "
+        "guard_double_tap_per_min=%.4f | guard_musty_per_min=%.4f | "
+        "guard_mechanical_goal_pct=%.2f | touches_per_min=%.2f | aerial_touch_pct=%.2f | "
+        "air_time_pct=%.2f | "
+        "spin_without_touch_pct=%.2f | mechanical_goals=%llu | total_goals=%llu | "
+        "total_agent_steps=%llu | nan_count=%lld | vram_mb=%.1f (gpu_used=%.1f)",
+        static_cast<double>(guard_result.win_rate),
+        guard_result.freestyle_score,
+        guard_result.episodes,
+        guard_result.air_dribble_per_min,
+        guard_result.flip_reset_per_min,
+        guard_result.double_tap_per_min,
+        guard_result.musty_per_min,
+        guard_result.mechanical_goal_pct,
+        guard_result.touches_per_min,
+        guard_result.aerial_touch_pct,
+        air_time_pct,
+        spin_without_touch_pct,
+        static_cast<unsigned long long>(c.mechanical_goals),
+        static_cast<unsigned long long>(c.total_goals),
+        static_cast<unsigned long long>(c.total_agent_steps),
+        static_cast<long long>(nan_count),
+        vram_allocated_mb,
+        vram_driver_used_mb);
+    if (!config_.eval_report_path.empty()) {
+        std::printf(" | eval_report=%s", config_.eval_report_path.string().c_str());
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+
+    if (!config_.eval_report_path.empty()) {
+        auto jnum = [](double v) {
+            if (!std::isfinite(v)) {
+                return json::JsonValue(nullptr);
+            }
+            return json::JsonValue(v);
+        };
+        auto ji64 = [](int64_t v) { return json::JsonValue(v); };
+        auto int_array = [](const std::vector<int64_t>& vals) {
+            json::JsonValue::Array arr;
+            arr.reserve(vals.size());
+            for (int64_t v : vals) {
+                arr.emplace_back(v);
+            }
+            return json::JsonValue(std::move(arr));
+        };
+        const bool shared_head_present =
+            ppo_->models().get("shared_head") != nullptr;
+        json::JsonValue::Object root;
+        root.emplace("mode", json::JsonValue(config_.mode));
+        root.emplace("obs_dim", ji64(env_set_->obs_dim()));
+        root.emplace("num_actions", ji64(env_set_->num_actions()));
+        root.emplace("eval_episodes", ji64(static_cast<int64_t>(guard_result.episodes)));
+        root.emplace("guard_episodes", ji64(static_cast<int64_t>(guard_result.episodes)));
+        root.emplace("guard_evaluated", json::JsonValue(true));
+        root.emplace("guard_winrate", jnum(static_cast<double>(guard_result.win_rate)));
+        root.emplace("guard_freestyle_score", jnum(guard_result.freestyle_score));
+        root.emplace("guard_air_dribble_per_min", jnum(guard_result.air_dribble_per_min));
+        root.emplace("guard_flip_reset_per_min", jnum(guard_result.flip_reset_per_min));
+        root.emplace("guard_double_tap_per_min", jnum(guard_result.double_tap_per_min));
+        root.emplace("guard_musty_per_min", jnum(guard_result.musty_per_min));
+        root.emplace("guard_mechanical_goal_pct", jnum(guard_result.mechanical_goal_pct));
+        root.emplace("guard_wins", ji64(static_cast<int64_t>(guard_result.wins)));
+        root.emplace("guard_losses", ji64(static_cast<int64_t>(guard_result.losses)));
+        root.emplace("guard_draws", ji64(static_cast<int64_t>(guard_result.draws)));
+        root.emplace("air_time_pct", jnum(air_time_pct));
+        root.emplace("spin_without_touch_pct", jnum(spin_without_touch_pct));
+        root.emplace("touches", ji64(static_cast<int64_t>(guard_result.touches)));
+        root.emplace(
+            "aerial_touches",
+            ji64(static_cast<int64_t>(guard_result.aerial_touches)));
+        root.emplace("touches_per_min", jnum(guard_result.touches_per_min));
+        root.emplace("aerial_touch_pct", jnum(guard_result.aerial_touch_pct));
+        root.emplace("air_dribble_events", ji64(static_cast<int64_t>(c.air_dribble_events)));
+        root.emplace("flip_reset_events", ji64(static_cast<int64_t>(c.flip_reset_events)));
+        root.emplace("double_tap_events", ji64(static_cast<int64_t>(c.double_tap_events)));
+        root.emplace("double_tap_goals", ji64(static_cast<int64_t>(c.double_tap_goals)));
+        root.emplace("musty_flick_events", ji64(static_cast<int64_t>(c.musty_flick_events)));
+        root.emplace("mechanical_goals", ji64(static_cast<int64_t>(c.mechanical_goals)));
+        root.emplace("air_steps", ji64(static_cast<int64_t>(c.air_steps)));
+        root.emplace(
+            "spin_without_touch_steps",
+            ji64(static_cast<int64_t>(c.spin_without_touch_steps)));
+        root.emplace(
+            "total_agent_steps",
+            ji64(static_cast<int64_t>(c.total_agent_steps)));
+        root.emplace("total_goals", ji64(static_cast<int64_t>(c.total_goals)));
+        root.emplace(
+            "steps_executed",
+            ji64(static_cast<int64_t>(guard_result.steps_executed)));
+        root.emplace("nan_count", ji64(nan_count));
+        root.emplace("nan_free", json::JsonValue(nan_count == 0));
+        root.emplace("vram_allocated_mb", jnum(vram_allocated_mb));
+        root.emplace("vram_driver_used_mb", jnum(vram_driver_used_mb));
+        root.emplace("policy_layers", int_array(config_.ppo.policy.layer_sizes));
+        root.emplace("critic_layers", int_array(config_.ppo.critic.layer_sizes));
+        root.emplace(
+            "shared_head_layers",
+            int_array(shared_head_present
+                          ? config_.ppo.shared_head.layer_sizes
+                          : std::vector<int64_t>{}));
+        root.emplace(
+            "activation",
+            json::JsonValue(
+                std::string(activation_to_string(config_.ppo.policy.activation_type))));
+        root.emplace("layer_norm", json::JsonValue(config_.ppo.policy.add_layer_norm));
+        root.emplace("residual", json::JsonValue(config_.ppo.policy.residual));
+        root.emplace("shared_head", json::JsonValue(shared_head_present));
+        root.emplace("normalize_obs", json::JsonValue(config_.normalize_obs));
+
+        const std::string report_text =
+            json::JsonValue(std::move(root)).dump(/*pretty=*/true, 2) + "\n";
+        const std::filesystem::path report_path = config_.eval_report_path;
+        const std::filesystem::path parent = report_path.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        std::filesystem::path tmp_path = report_path;
+        tmp_path += ".tmp";
+        {
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) {
+                throw std::runtime_error(
+                    "Learner::run_eval_only: failed to open eval report temp file: " +
+                    tmp_path.string());
+            }
+            ofs << report_text;
+            ofs.flush();
+            if (!ofs.good()) {
+                throw std::runtime_error(
+                    "Learner::run_eval_only: failed writing eval report temp file: " +
+                    tmp_path.string());
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(report_path, ec);
+        std::filesystem::rename(tmp_path, report_path, ec);
+        if (ec) {
+            std::error_code cleanup_ec;
+            std::filesystem::remove(tmp_path, cleanup_ec);
+            throw std::runtime_error(
+                "Learner::run_eval_only: failed to finalize eval report: " +
+                report_path.string());
+        }
+    }
+
+    if (nan_count > 0) {
+        throw std::runtime_error(
+            "Learner::run_eval_only: non-finite guard evaluation metric detected (nan_count=" +
+            std::to_string(nan_count) + ")");
+    }
+    return summary;
+}
+
 TrainSummary Learner::run() {
     c10::cuda::CUDAStreamGuard stream_guard(env_view_->cuda_stream());
+
+    if (config_.eval_only) {
+        return run_eval_only();
+    }
 
     const cudaStream_t stream = env_set_->stream();
     const torch::Device device = env_view_->device();

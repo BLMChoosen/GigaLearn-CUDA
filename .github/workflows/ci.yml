@@ -179,3 +179,32 @@ jobs:
             -DCMAKE_PREFIX_PATH=/opt/libtorch \
             -DGIGALEARN_ENABLE_NCCL=ON
           cmake --build --preset linux-x64-ninja-release-torch -j"$(nproc)"
+
+  # ---------------------------------------------------------------------------
+  # Job 4: Hosted Linux Python tool tests (Phase 5B replay/ID/BC tooling)
+  #
+  # CPU-only and dataset-free: uses fixtures/synthetic data, numpy, pytest and a
+  # CPU PyTorch wheel (the imitation tools import torch on CPU; no GPU needed).
+  # ---------------------------------------------------------------------------
+  python-tests:
+    name: Python Tool Tests (Ubuntu, CPU, numpy/pytest/torch)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GigaLearn-CUDA
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies (numpy, pytest, CPU PyTorch)
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pytest
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Run Python tool tests
+        shell: bash
+        run: python -m pytest tests/python -q

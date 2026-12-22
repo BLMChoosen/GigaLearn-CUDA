@@ -34,8 +34,11 @@ struct CliOptions {
     std::optional<int64_t> freeze_policy_updates;
     std::filesystem::path save_dir;
     std::filesystem::path resume_dir;
+    std::optional<std::filesystem::path> init_policy_weights;
     std::optional<std::filesystem::path> config_file;
     std::optional<std::filesystem::path> metrics_file;
+    std::optional<std::filesystem::path> eval_report;
+    bool eval_only = false;
     uint64_t save_interval = 50;
 
     uint32_t tick_skip = 8;
@@ -129,6 +132,10 @@ void print_help(const char* argv0) {
         << "  --freeze-policy-updates <N>  Freeze policy (and shared head) optimizer steps for N updates (default: 0)\n"
         << "  --save <dir>                 Checkpoint output directory\n"
         << "  --resume <dir>               Checkpoint directory to resume from\n"
+        << "  --init-policy-weights <npz>  Load BC/IL policy (+shared_head) weights from an uncompressed .npz bundle\n"
+        << "                               before training/guard eval (mutually exclusive with --resume)\n"
+        << "  --eval-only                  Run deterministic guard evaluation only (no PPO updates; requires --guard-eval)\n"
+        << "  --eval-report <path>         Write the --eval-only guard/metrics report JSON to <path>\n"
         << "  --save-interval <U>          Save checkpoint every U updates when --save is set (default: 50, 0=end only)\n"
         << "  --config <path>              Dynamic JSON config file (supports live hot-reload)\n"
         << "  --metrics-file <path>        Output path for metrics.jsonl telemetry\n"
@@ -351,6 +358,20 @@ CliOptions parse_cli(int argc, char** argv) {
             if (opts.resume_dir.empty()) {
                 throw std::invalid_argument("--resume path cannot be empty");
             }
+        } else if (arg == "--init-policy-weights") {
+            const std::filesystem::path p = next_arg(i, argc, argv, arg);
+            if (p.empty()) {
+                throw std::invalid_argument("--init-policy-weights path cannot be empty");
+            }
+            opts.init_policy_weights = p;
+        } else if (arg == "--eval-only") {
+            opts.eval_only = true;
+        } else if (arg == "--eval-report") {
+            const std::filesystem::path p = next_arg(i, argc, argv, arg);
+            if (p.empty()) {
+                throw std::invalid_argument("--eval-report path cannot be empty");
+            }
+            opts.eval_report = p;
         } else if (arg == "--save-interval") {
             opts.save_interval = parse_u64(next_arg(i, argc, argv, arg), arg);
         } else if (arg == "--config") {
@@ -685,6 +706,18 @@ gigalearn_cuda::StateSetterMode parse_state_setter(std::string_view mode) {
 }
 
 gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
+    if (opts.eval_only && !opts.guard_eval) {
+        throw std::invalid_argument("--eval-only requires --guard-eval");
+    }
+    if (opts.eval_report.has_value() && !opts.eval_only) {
+        throw std::invalid_argument("--eval-report requires --eval-only");
+    }
+    if (opts.init_policy_weights.has_value() && !opts.resume_dir.empty()) {
+        throw std::invalid_argument(
+            "--init-policy-weights and --resume are mutually exclusive; "
+            "pass only one of them");
+    }
+
     std::optional<gigalearn_cuda::DynamicConfig> dyn_cfg;
     if (opts.config_file.has_value()) {
         dyn_cfg = gigalearn_cuda::load_dynamic_config_file(*opts.config_file);
@@ -789,6 +822,13 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
     cfg.use_cuda_graph = opts.use_cuda_graph;
     cfg.save_path = opts.save_dir;
     cfg.resume_path = opts.resume_dir;
+    if (opts.init_policy_weights.has_value()) {
+        cfg.init_policy_weights = *opts.init_policy_weights;
+    }
+    cfg.eval_only = opts.eval_only;
+    if (opts.eval_report.has_value()) {
+        cfg.eval_report_path = *opts.eval_report;
+    }
     cfg.save_interval_updates = opts.save_interval;
     if (opts.config_file.has_value()) {
         cfg.config_path = *opts.config_file;

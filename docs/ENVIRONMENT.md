@@ -172,3 +172,104 @@ GigaLearn-CUDA v1.1.0
 ```
 
 `gigalearn_cuda::probe_runtime()` creates a non-default `cudaStream_t` (`cudaStreamNonBlocking`), constructs `rocketsim_cuda::SimContext(4, 2, stream)` inside a nested scope, executes `ResetToDefault()` + `Step()`, calls `cudaStreamSynchronize(stream)`, checks `cudaGetLastError() == cudaSuccess`, and destroys `SimContext` **before** calling `cudaStreamDestroy(stream)`.
+
+---
+
+## L40S / Python Offline Training Toolchain (Phase 5B)
+
+Phase 5B adds an **offline** Python/PyTorch toolchain (`tools/imit/`, `tools/replay_dataset.py`,
+`tools/download_replays.py`) that runs on the Linux/L40S server, separate from the native C++/CUDA
+trainer. It is intentionally isolated: offline data processing and ID/BC training may use host I/O
+and PyTorch freely, while the C++ trainer hot path keeps its zero-copy/VRAM/CUDA-Graph invariants.
+
+### Local verified versions (workstation, for reference)
+
+- Python `3.14.7` (`C:\Users\Choosen\AppData\Local\Programs\Python\Python314\python.exe`)
+- NumPy + `pytest` installed in ambient Python / `nanobind` available for `RocketSim`
+  `SUBDIRECTORY` builds
+- `rrrocket` `0.11.9` (Windows sample at
+  `C:\Users\Choosen\AppData\Local\Temp\opencode\rrrocket\rrrocket-0.11.9-x86_64-pc-windows-msvc\rrrocket.exe`;
+  `rrrocket -n <file>` emits JSON with `network_frames`/`names`; no player control value stream)
+- CUDA Toolkit `13.4` (`V13.4.92`), standalone LibTorch `2.16.0+cu134` at `C:\libtorch-cu134`
+- Local replay sample for smoke only: 300 1v1 `.replay` files in `build/data/replays_1v1/`; no
+  dataset is downloaded locally.
+- Local offline PyTorch: `torch 2.14.1+cpu` (`torch.version.cuda=None`, `torch.cuda.is_available()=False`)
+  in ambient Python 3.14.7; local Phase 5B smoke therefore trained ID/BC on CPU and used LibTorch
+  `2.16.0+cu134` only for the C++ trainer/simulator evaluation (measurements in `docs/BENCHMARKS.md`).
+
+### Server requirements (L40S, Ubuntu 22.04/24.04)
+
+| Component | Requirement / notes |
+| :--- | :--- |
+| GPU / driver | NVIDIA L40S (`sm_89`, 48 GB VRAM), driver new enough for CUDA 13.4; verify `nvidia-smi` |
+| CUDA Toolkit | `13.4` (`nvcc --version`); Linux presets default `CMAKE_CUDA_ARCHITECTURES=89` (matches L40S) |
+| C++ LibTorch | `2.16.0+cu134` at `~/libtorch-cu134` (or `LIBTORCH_DIR`) — only for the C++ trainer; `LD_LIBRARY_PATH=$LIBTORCH/lib` when running C++ binaries |
+| Python | `3.11+` (3.11–3.14 supported by tools; CI uses 3.11); dedicated venv at `~/.venvs/gigalearn` (`VENV_DIR` override) |
+| Python packages | `numpy`, `pytest`, `nanobind` (RocketSim bindings), optional PyTorch GPU wheel (`torch`, chosen explicitly); `rrrocket` binary installed into the venv `bin/` |
+| `rrrocket` | `0.11.9` Linux musl binary, installed by `tools/setup_linux_server.sh` (`RRROCKET_URL`); exported as `RRROCKET=~/.venvs/gigalearn/bin/rrrocket` or on `PATH` |
+| Disk | 2k–5k 1v1 dry-run: ≥ ~20 GiB free; full 1v1 (raw 37.5 GB + RLD1 ~34–49 GB + derived PSL1 ~83 GB if kept): ≥ ~180–220 GiB free; `--min-disk-gb` warns below the configured threshold (default 50) |
+| RAM | scales with `--workers` and replay JSON size; keep ≥ ~8 GiB available, avoid swap, start at `--workers 8`–`16` and watch RSS; use `--limit` for small dry-runs |
+
+### PyTorch wheel compatibility rule (R5)
+
+- Install PyTorch **only inside the dedicated venv**, using wheels compatible with the server's
+  driver/GPU. `tools/setup_linux_server.sh` does **not** install torch by default; request it
+  explicitly:
+  ```bash
+  ./tools/setup_linux_server.sh --skip-apt --skip-cuda --with-imitation \
+    --torch-wheel "torch==<version>+<cuda-tag>" \
+    --torch-index-url "https://download.pytorch.org/whl/<cuda-tag>"
+  # or after setup:
+  source ~/.venvs/gigalearn/bin/activate
+  python -m pip install "torch==<version>+<cuda-tag>" --index-url "https://download.pytorch.org/whl/<cuda-tag>"
+  ```
+  (`IMIT_TORCH_SPEC` / `IMIT_TORCH_INDEX_URL` environment variables are also supported.)
+- Verify the wheel after install:
+  ```bash
+  python - <<'PY'
+  import torch
+  print(torch.__version__, torch.version.cuda, torch.cuda.is_available(),
+        torch.cuda.get_device_name(0) if torch.cuda.is_available() else "no-cuda")
+  PY
+  ```
+  `torch.version.cuda` must be loadable by the installed NVIDIA driver (e.g. a `cu128` wheel needs a
+  driver supporting CUDA 12.8 runtime; a `cu13x` wheel needs a matching 13.x-capable driver).
+- **Never link the Python venv's torch against the C++ build.** On Windows, `RLGym-CUDA\.venv`
+  contains `torch 2.11.0+cu128` (CUDA 12.8) while the C++ build uses CUDA 13.4 / LibTorch
+  `2.16.0+cu134`; mixing them creates a CUDA runtime ABI/DLL mismatch. On the L40S, keep the same
+  separation: `cmake`/`LIBTORCH`/`LD_LIBRARY_PATH` for the trainer point at `~/libtorch-cu134`, never
+  at `~/.venvs/gigalearn/lib/python*/site-packages/torch`. If no compatible PyTorch wheel is
+  available for the server, use the C++/LibTorch fallback path documented in the Phase 5B plan
+  instead of mixing ABIs.
+- `tools/setup_linux_server.sh --with-imitation` prints the detected Python/NumPy/pytest/torch and
+  `rrrocket` versions and warns if `torch.cuda.is_available()` is false.
+
+### Disk / RAM / worker expectations
+
+- `tools/replay_dataset.py --workers N` runs `rrrocket` subprocesses in parallel; each worker parses
+  one replay JSON at a time. Memory is bounded by `N × (largest replay JSON + parser overhead)`.
+  Start with `N=8–16` on the L40S, monitor `free -h`, and decrease `N` if RSS approaches RAM.
+  `--limit K` processes only the first `K` replays for smoke/dry-runs (e.g. local 20-replay smoke).
+- Server-side only downloads (`tools/download_replays.py`): 1v1 full ~48.5k replays / ~37.5 GB;
+  2v2 ~52.3k / ~55 GB; 3v3 ~45.6k / ~75.9 GB; all ~146k / ~183 GB (plan estimates). Derived
+  artifact size formulas (RLD1/PSL1/IDG1) are in
+  [`docs/PHASE5B_RUNBOOK.md`](PHASE5B_RUNBOOK.md#12-derived-artifact-size-formulas-from-frozen-formats-estimates-not-measurements).
+
+### L40S server record (fill after first login)
+
+> Placeholders — record the actual server values (do not copy workstation numbers here). These feed
+> `docs/BENCHMARKS.md` Phase 5B environment table.
+
+| Field | Measured value |
+| :--- | :--- |
+| Date / hostname | *pending server run* |
+| `nvidia-smi` GPU name / driver / VRAM | *pending server run* |
+| `nvcc --version` / `CUDA_HOME` | *pending server run* |
+| OS (`/etc/os-release`) | *pending server run* |
+| CPU / RAM (`nproc`, `free -h`) | *pending server run* |
+| Disk free at workspace (`df -h`) | *pending server run* |
+| `LIBTORCH_DIR` (`TorchConfig.cmake` version) | *pending server run* |
+| Python / NumPy / pytest versions | *pending server run* |
+| PyTorch wheel (`torch.__version__`, `torch.version.cuda`, `torch.cuda.is_available()`) | *pending server run* |
+| `rrrocket` path / version | *pending server run* |
+| CTest results (`linux-x64-ninja-release`, `-torch`) + `pytest tests/python` | *pending server run* |

@@ -136,6 +136,30 @@ if(_gigalearn_has_rocketsim EQUAL 1)
     if(WIN32)
         target_link_libraries(gigalearn_cuda_core PUBLIC ws2_32)
     endif()
+
+    # Phase 5B W2.1: offline inverse-dynamics data generator (IDG1 shards).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/id_data_main.cu")
+        add_executable(gigalearn_cuda_id_data
+            src/id_data_main.cu
+        )
+        target_link_libraries(gigalearn_cuda_id_data
+            PRIVATE
+                GigaLearn::CUDA
+        )
+        if(MSVC)
+            target_compile_options(gigalearn_cuda_id_data
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
+            )
+        else()
+            target_compile_options(gigalearn_cuda_id_data
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
+            )
+        endif()
+    endif()
 endif()
 
 set(_gigalearn_has_torch 0)
@@ -474,6 +498,27 @@ if(GIGALEARN_BUILD_TESTS)
             endif()
             gigalearn_copy_torch_dlls(gigalearn_cuda_phase5_torch)
             add_test(NAME gigalearn_cuda_phase5_torch COMMAND gigalearn_cuda_phase5_torch)
+
+            add_executable(gigalearn_cuda_phase5b_torch
+                tests/test_phase5b_torch.cpp
+            )
+            target_link_libraries(gigalearn_cuda_phase5b_torch
+                PRIVATE
+                    GigaLearn::Torch
+            )
+            if(MSVC)
+                target_compile_options(gigalearn_cuda_phase5b_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+                )
+            else()
+                target_compile_options(gigalearn_cuda_phase5b_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                )
+            endif()
+            gigalearn_copy_torch_dlls(gigalearn_cuda_phase5b_torch)
+            add_test(NAME gigalearn_cuda_phase5b_torch COMMAND gigalearn_cuda_phase5b_torch)
         endif()
     endif()
 endif()

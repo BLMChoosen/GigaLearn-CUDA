@@ -1,0 +1,39 @@
+{
+  "mode": "1v1",
+  "obs_dim": 89,
+  "cars_per_env": 2,
+  "num_actions": 90,
+  "policy_layer_sizes": [1024, 1024, 512, 512],
+  "activation": "silu",
+  "layer_norm": true,
+  "residual": true,
+  "init": "orthogonal",
+  "optim": "adamw",
+  "lr": 0.0003,
+  "weight_decay": 0.01,
+  "grad_clip_norm": 1.0,
+  "batch_size": 1024,
+  "epochs": 10,
+  "lr_schedule": "cosine",
+  "min_lr": 0.0,
+  "label_smoothing": 0.0,
+  "val_fraction": 0.1,
+  "amp": "bf16",
+  "seed": 42,
+  "oversample": {
+    "ball_above_crossbar": 1.5,
+    "air_car_ball_contact": 2.0,
+    "flip_after_aerial": 2.5,
+    "air_dribble_window": 2.5,
+    "backboard_window": 2.0,
+    "wall_air_window": 1.75,
+    "hood_window": 2.0,
+    "aerial_dense": 2.5
+  },
+  "min_confidence": 0.0,
+  "eval": {
+    "batch_size": 1024,
+    "per_category": true,
+    "top_n": 10
+  }
+}

@@ -1,5 +1,6 @@
 #include "gigalearn_cuda/models.hpp"
 #include "gigalearn_cuda/common.cuh"
+#include "gigalearn_cuda/config.hpp"
 
 #include <ATen/autocast_mode.h>
 #include <ATen/ops/_amp_foreach_non_finite_check_and_unscale.h>
@@ -15,10 +16,19 @@
 #include <torch/serialize.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace gigalearn_cuda {
@@ -177,6 +187,602 @@ std::string format_shapes(const std::vector<std::vector<int64_t>>& shapes) {
     }
     oss << "]";
     return oss.str();
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5B: uncompressed .npz policy bundle reader (ZIP stored + NPY + JSON)
+// ---------------------------------------------------------------------------
+
+const char* activation_type_name(ModelActivationType type) {
+    switch (type) {
+    case ModelActivationType::ReLU:
+        return "relu";
+    case ModelActivationType::LeakyReLU:
+        return "leaky_relu";
+    case ModelActivationType::Sigmoid:
+        return "sigmoid";
+    case ModelActivationType::Tanh:
+        return "tanh";
+    case ModelActivationType::SiLU:
+        return "silu";
+    case ModelActivationType::GELU:
+        return "gelu";
+    }
+    return "unknown";
+}
+
+std::string format_int_vector(const std::vector<int64_t>& vals) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < vals.size(); ++i) {
+        if (i > 0) {
+            oss << ", ";
+        }
+        oss << vals[i];
+    }
+    oss << "]";
+    return oss.str();
+}
+
+uint16_t load_u16_le(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(
+        static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8U));
+}
+
+uint32_t load_u32_le(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8U) |
+           (static_cast<uint32_t>(p[2]) << 16U) |
+           (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+uint32_t crc32_stored(const uint8_t* data, size_t size) {
+    static const std::array<uint32_t, 256> kTable = [] {
+        std::array<uint32_t, 256> table{};
+        for (uint32_t i = 0; i < 256U; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1U) != 0U ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
+            }
+            table[i] = c;
+        }
+        return table;
+    }();
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < size; ++i) {
+        crc = kTable[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8U);
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+struct ZipStoredEntry {
+    std::string name;
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+};
+
+std::vector<ZipStoredEntry> read_stored_zip(
+    const std::vector<uint8_t>& buf,
+    const std::string& label)
+{
+    if (buf.size() < 22) {
+        throw std::runtime_error(label + ": not a valid .npz/ZIP archive (file too small)");
+    }
+    const size_t max_eocd = buf.size() - 22;
+    const size_t min_eocd = (buf.size() > 22 + 65535)
+        ? (buf.size() - 22 - 65535)
+        : 0;
+    size_t eocd = SIZE_MAX;
+    for (size_t pos = max_eocd + 1; pos > min_eocd;) {
+        --pos;
+        if (load_u32_le(buf.data() + pos) != 0x06054b50U) {
+            continue;
+        }
+        const uint16_t comment_len = load_u16_le(buf.data() + pos + 20);
+        if (pos + 22 + static_cast<size_t>(comment_len) == buf.size()) {
+            eocd = pos;
+            break;
+        }
+    }
+    if (eocd == SIZE_MAX) {
+        throw std::runtime_error(
+            label + ": ZIP End-Of-Central-Directory record not found (not an uncompressed .npz)");
+    }
+
+    const uint16_t disk_num = load_u16_le(buf.data() + eocd + 4);
+    const uint16_t cd_disk = load_u16_le(buf.data() + eocd + 6);
+    const uint16_t entries_disk = load_u16_le(buf.data() + eocd + 8);
+    const uint16_t entries_total = load_u16_le(buf.data() + eocd + 10);
+    const uint32_t cd_size = load_u32_le(buf.data() + eocd + 12);
+    const uint32_t cd_offset = load_u32_le(buf.data() + eocd + 16);
+    if (disk_num != 0 || cd_disk != 0 || entries_disk != entries_total) {
+        throw std::runtime_error(label + ": multi-disk ZIP archives are not supported");
+    }
+    if (entries_total == 0U) {
+        throw std::runtime_error(label + ": empty .npz archive");
+    }
+    if (entries_total == 0xFFFFU || cd_size == 0xFFFFFFFFU || cd_offset == 0xFFFFFFFFU) {
+        throw std::runtime_error(label + ": ZIP64 archives are not supported");
+    }
+    if (static_cast<uint64_t>(cd_offset) + static_cast<uint64_t>(cd_size) > buf.size()) {
+        throw std::runtime_error(label + ": ZIP central directory out of bounds (truncated file?)");
+    }
+
+    const size_t cd_end = static_cast<size_t>(cd_offset) + static_cast<size_t>(cd_size);
+    size_t pos = static_cast<size_t>(cd_offset);
+    std::vector<ZipStoredEntry> entries;
+    entries.reserve(entries_total);
+    for (uint32_t idx = 0; idx < entries_total; ++idx) {
+        if (pos + 46 > cd_end) {
+            throw std::runtime_error(label + ": truncated ZIP central directory");
+        }
+        const uint8_t* p = buf.data() + pos;
+        if (load_u32_le(p) != 0x02014b50U) {
+            throw std::runtime_error(label + ": invalid ZIP central directory entry signature");
+        }
+        const uint16_t flags = load_u16_le(p + 8);
+        const uint16_t method = load_u16_le(p + 10);
+        const uint32_t crc = load_u32_le(p + 16);
+        const uint32_t comp_size = load_u32_le(p + 20);
+        const uint32_t uncomp_size = load_u32_le(p + 24);
+        const uint16_t name_len = load_u16_le(p + 28);
+        const uint16_t extra_len = load_u16_le(p + 30);
+        const uint16_t comment_len = load_u16_le(p + 32);
+        const uint16_t disk_start = load_u16_le(p + 34);
+        const uint32_t local_offset = load_u32_le(p + 42);
+        const size_t entry_len = 46U + static_cast<size_t>(name_len) +
+            static_cast<size_t>(extra_len) + static_cast<size_t>(comment_len);
+        if (pos + entry_len > cd_end) {
+            throw std::runtime_error(label + ": truncated ZIP central directory entry");
+        }
+        std::string name(reinterpret_cast<const char*>(p + 46), name_len);
+        if ((flags & 0x0001U) != 0U || (flags & 0x0040U) != 0U) {
+            throw std::runtime_error(
+                label + ": encrypted ZIP entry '" + name + "' is not supported");
+        }
+        if (disk_start != 0U) {
+            throw std::runtime_error(label + ": multi-disk ZIP entries are not supported");
+        }
+        if (method != 0U) {
+            throw std::runtime_error(
+                label + ": compressed ZIP entry '" + name + "' (method " +
+                std::to_string(method) +
+                ") is not supported; .npz must use uncompressed stored entries (np.savez)");
+        }
+        if (comp_size == 0xFFFFFFFFU || uncomp_size == 0xFFFFFFFFU ||
+            local_offset == 0xFFFFFFFFU) {
+            throw std::runtime_error(
+                label + ": ZIP64 entry '" + name + "' is not supported");
+        }
+        if (comp_size != uncomp_size) {
+            throw std::runtime_error(
+                label + ": stored ZIP entry '" + name + "' has mismatched compressed/uncompressed sizes");
+        }
+        if (static_cast<uint64_t>(local_offset) + 30U > buf.size()) {
+            throw std::runtime_error(
+                label + ": local ZIP header out of bounds for '" + name + "' (truncated file?)");
+        }
+        const uint8_t* lp = buf.data() + local_offset;
+        if (load_u32_le(lp) != 0x04034b50U) {
+            throw std::runtime_error(
+                label + ": invalid local ZIP header signature for '" + name + "'");
+        }
+        const uint16_t local_method = load_u16_le(lp + 8);
+        if (local_method != 0U) {
+            throw std::runtime_error(
+                label + ": compressed local ZIP entry '" + name + "' is not supported");
+        }
+        const uint16_t lname_len = load_u16_le(lp + 26);
+        const uint16_t lextra_len = load_u16_le(lp + 28);
+        const uint64_t data_off = static_cast<uint64_t>(local_offset) + 30U +
+            static_cast<uint64_t>(lname_len) + static_cast<uint64_t>(lextra_len);
+        if (data_off + static_cast<uint64_t>(uncomp_size) > buf.size()) {
+            throw std::runtime_error(
+                label + ": ZIP entry '" + name + "' data out of bounds (truncated file?)");
+        }
+        const uint8_t* data = buf.data() + static_cast<size_t>(data_off);
+        const uint32_t actual_crc = crc32_stored(data, uncomp_size);
+        if (actual_crc != crc) {
+            throw std::runtime_error(
+                label + ": ZIP entry '" + name + "' CRC32 mismatch (corrupted file)");
+        }
+        entries.push_back(ZipStoredEntry{std::move(name), data, uncomp_size});
+        pos += entry_len;
+    }
+    return entries;
+}
+
+struct NpyView {
+    std::string descr;
+    std::vector<int64_t> shape;
+    const uint8_t* data = nullptr;
+    size_t data_bytes = 0;
+    size_t numel = 0;
+};
+
+size_t npy_header_value_start(
+    std::string_view header,
+    std::string_view key,
+    const std::string& label)
+{
+    for (char quote : {'\'', '"'}) {
+        std::string needle;
+        needle.reserve(key.size() + 2);
+        needle.push_back(quote);
+        needle.append(key);
+        needle.push_back(quote);
+        const size_t pos = header.find(needle);
+        if (pos == std::string_view::npos) {
+            continue;
+        }
+        size_t i = pos + needle.size();
+        while (i < header.size() &&
+               std::isspace(static_cast<unsigned char>(header[i]))) {
+            ++i;
+        }
+        if (i >= header.size() || header[i] != ':') {
+            throw std::runtime_error(
+                label + ": malformed .npy header (missing ':' after '" + std::string(key) + "')");
+        }
+        ++i;
+        while (i < header.size() &&
+               std::isspace(static_cast<unsigned char>(header[i]))) {
+            ++i;
+        }
+        return i;
+    }
+    throw std::runtime_error(
+        label + ": .npy header missing required key '" + std::string(key) + "'");
+}
+
+std::string parse_npy_quoted_value(
+    std::string_view header,
+    std::string_view key,
+    const std::string& label)
+{
+    size_t i = npy_header_value_start(header, key, label);
+    if (i >= header.size() || (header[i] != '\'' && header[i] != '"')) {
+        throw std::runtime_error(
+            label + ": .npy header key '" + std::string(key) + "' must be a quoted string");
+    }
+    const char quote = header[i++];
+    std::string out;
+    while (i < header.size() && header[i] != quote) {
+        if (header[i] == '\\' && i + 1 < header.size()) {
+            ++i;
+        }
+        out.push_back(header[i++]);
+    }
+    if (i >= header.size()) {
+        throw std::runtime_error(
+            label + ": unterminated string for .npy header key '" + std::string(key) + "'");
+    }
+    return out;
+}
+
+std::string_view parse_npy_bare_value(
+    std::string_view header,
+    std::string_view key,
+    const std::string& label)
+{
+    size_t i = npy_header_value_start(header, key, label);
+    const size_t start = i;
+    while (i < header.size() && header[i] != ',' && header[i] != '}' &&
+           !std::isspace(static_cast<unsigned char>(header[i]))) {
+        ++i;
+    }
+    if (i == start) {
+        throw std::runtime_error(
+            label + ": missing scalar value for .npy header key '" + std::string(key) + "'");
+    }
+    return header.substr(start, i - start);
+}
+
+std::vector<int64_t> parse_npy_shape_value(
+    std::string_view header,
+    const std::string& label)
+{
+    size_t i = npy_header_value_start(header, "shape", label);
+    if (i >= header.size() || header[i] != '(') {
+        throw std::runtime_error(label + ": .npy header 'shape' must be a tuple");
+    }
+    ++i;
+    std::vector<int64_t> shape;
+    while (true) {
+        while (i < header.size() &&
+               std::isspace(static_cast<unsigned char>(header[i]))) {
+            ++i;
+        }
+        if (i >= header.size()) {
+            throw std::runtime_error(label + ": unterminated .npy 'shape' tuple");
+        }
+        if (header[i] == ')') {
+            break;
+        }
+        bool negative = false;
+        if (header[i] == '-') {
+            negative = true;
+            ++i;
+        } else if (header[i] == '+') {
+            ++i;
+        }
+        if (i >= header.size() ||
+            !std::isdigit(static_cast<unsigned char>(header[i]))) {
+            throw std::runtime_error(label + ": malformed .npy 'shape' tuple");
+        }
+        int64_t value = 0;
+        while (i < header.size() &&
+               std::isdigit(static_cast<unsigned char>(header[i]))) {
+            const int64_t digit = static_cast<int64_t>(header[i] - '0');
+            if (value > (std::numeric_limits<int64_t>::max() - digit) / 10) {
+                throw std::runtime_error(label + ": .npy shape dimension overflow");
+            }
+            value = value * 10 + digit;
+            ++i;
+        }
+        if (negative) {
+            throw std::runtime_error(label + ": .npy shape has negative dimension");
+        }
+        shape.push_back(value);
+        while (i < header.size() &&
+               std::isspace(static_cast<unsigned char>(header[i]))) {
+            ++i;
+        }
+        if (i >= header.size()) {
+            throw std::runtime_error(label + ": unterminated .npy 'shape' tuple");
+        }
+        if (header[i] == ',') {
+            ++i;
+            continue;
+        }
+        if (header[i] == ')') {
+            break;
+        }
+        throw std::runtime_error(label + ": malformed .npy 'shape' tuple");
+    }
+    return shape;
+}
+
+NpyView parse_npy_entry(const uint8_t* bytes, size_t size, const std::string& label) {
+    static constexpr uint8_t kMagic[6] = {0x93, 'N', 'U', 'M', 'P', 'Y'};
+    if (size < 10 || std::memcmp(bytes, kMagic, 6) != 0) {
+        throw std::runtime_error(label + ": not a NumPy .npy array (bad magic)");
+    }
+    const uint8_t major = bytes[6];
+    size_t header_start = 0;
+    size_t header_len = 0;
+    if (major == 1) {
+        header_len = load_u16_le(bytes + 8);
+        header_start = 10;
+    } else if (major == 2 || major == 3) {
+        if (size < 12) {
+            throw std::runtime_error(label + ": truncated .npy v2/v3 header");
+        }
+        header_len = load_u32_le(bytes + 8);
+        header_start = 12;
+    } else {
+        throw std::runtime_error(
+            label + ": unsupported .npy format version " + std::to_string(major));
+    }
+    if (header_len == 0 || header_start + header_len > size) {
+        throw std::runtime_error(label + ": truncated .npy header");
+    }
+    const std::string_view header(
+        reinterpret_cast<const char*>(bytes + header_start), header_len);
+
+    NpyView out;
+    out.descr = parse_npy_quoted_value(header, "descr", label);
+    const std::string_view fortran = parse_npy_bare_value(header, "fortran_order", label);
+    if (fortran != "False") {
+        throw std::runtime_error(
+            label + ": .npy fortran_order must be False (got '" + std::string(fortran) + "')");
+    }
+    out.shape = parse_npy_shape_value(header, label);
+    out.numel = 1;
+    for (int64_t dim : out.shape) {
+        if (dim < 0) {
+            throw std::runtime_error(label + ": .npy shape has negative dimension");
+        }
+        if (dim == 0) {
+            out.numel = 0;
+        } else if (out.numel != 0) {
+            if (out.numel > std::numeric_limits<size_t>::max() /
+                                static_cast<size_t>(dim)) {
+                throw std::runtime_error(label + ": .npy shape element count overflow");
+            }
+            out.numel *= static_cast<size_t>(dim);
+        }
+    }
+    const size_t data_off = header_start + header_len;
+    out.data = bytes + data_off;
+    out.data_bytes = size - data_off;
+    return out;
+}
+
+bool is_float32_descr(const std::string& descr) {
+    return descr == "<f4" || descr == "=f4" || descr == "|f4";
+}
+
+bool is_uint8_descr(const std::string& descr) {
+    return descr == "|u1" || descr == "<u1" || descr == "=u1";
+}
+
+std::string read_metadata_string(
+    const json::JsonValue& obj,
+    const char* key,
+    const std::string& label)
+{
+    const auto* v = obj.find(key);
+    if (v == nullptr) {
+        throw std::runtime_error(
+            label + ": metadata missing required field '" + key + "'");
+    }
+    if (!v->is_string()) {
+        throw std::runtime_error(
+            label + ": metadata field '" + key + "' must be a string");
+    }
+    return v->as_string();
+}
+
+std::optional<std::string> read_optional_metadata_string(
+    const json::JsonValue& obj,
+    const char* key,
+    const std::string& label)
+{
+    const auto* v = obj.find(key);
+    if (v == nullptr) {
+        return std::nullopt;
+    }
+    if (!v->is_string()) {
+        throw std::runtime_error(
+            label + ": metadata field '" + key + "' must be a string");
+    }
+    return v->as_string();
+}
+
+int64_t read_metadata_int(
+    const json::JsonValue& obj,
+    const char* key,
+    const std::string& label)
+{
+    const auto* v = obj.find(key);
+    if (v == nullptr) {
+        throw std::runtime_error(
+            label + ": metadata missing required field '" + key + "'");
+    }
+    if (!v->is_number()) {
+        throw std::runtime_error(
+            label + ": metadata field '" + key + "' must be an integer");
+    }
+    try {
+        return v->as_int64();
+    } catch (const std::exception&) {
+        throw std::runtime_error(
+            label + ": metadata field '" + key + "' must be an exact integer");
+    }
+}
+
+bool read_metadata_bool(
+    const json::JsonValue& obj,
+    const char* key,
+    bool default_value,
+    const std::string& label)
+{
+    const auto* v = obj.find(key);
+    if (v == nullptr) {
+        return default_value;
+    }
+    if (!v->is_bool()) {
+        throw std::runtime_error(
+            label + ": metadata field '" + key + "' must be a boolean");
+    }
+    return v->as_bool();
+}
+
+std::vector<int64_t> read_metadata_int_array(
+    const json::JsonValue& obj,
+    const char* key,
+    bool required,
+    bool& found,
+    const std::string& label)
+{
+    found = false;
+    const auto* v = obj.find(key);
+    if (v == nullptr) {
+        if (required) {
+            throw std::runtime_error(
+                label + ": metadata missing required field '" + key + "'");
+        }
+        return {};
+    }
+    if (!v->is_array()) {
+        throw std::runtime_error(
+            label + ": metadata field '" + key + "' must be an array of integers");
+    }
+    found = true;
+    std::vector<int64_t> out;
+    const auto& arr = v->as_array();
+    out.reserve(arr.size());
+    for (const auto& item : arr) {
+        if (!item.is_number()) {
+            throw std::runtime_error(
+                label + ": metadata field '" + key + "' must contain only integers");
+        }
+        try {
+            out.push_back(item.as_int64());
+        } catch (const std::exception&) {
+            throw std::runtime_error(
+                label + ": metadata field '" + key + "' must contain only exact integers");
+        }
+    }
+    return out;
+}
+
+PolicyWeightsMetadata parse_policy_metadata(
+    const std::string& json_text,
+    const std::string& label)
+{
+    json::JsonValue root;
+    try {
+        root = json::JsonValue::parse(json_text);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(label + ": invalid metadata JSON: " + e.what());
+    }
+    if (!root.is_object()) {
+        throw std::runtime_error(label + ": metadata JSON root must be an object");
+    }
+
+    PolicyWeightsMetadata meta;
+    meta.format = read_metadata_string(root, "format", label);
+    if (meta.format != "gigalearn-cuda-policy-npz") {
+        throw std::runtime_error(
+            label + ": unexpected metadata format '" + meta.format +
+            "' (expected 'gigalearn-cuda-policy-npz')");
+    }
+    meta.version = read_metadata_int(root, "version", label);
+    if (meta.version != 1) {
+        throw std::runtime_error(
+            label + ": unsupported metadata version " + std::to_string(meta.version) +
+            " (expected 1)");
+    }
+    meta.obs_dim = read_metadata_int(root, "obs_dim", label);
+    meta.num_actions = read_metadata_int(root, "num_actions", label);
+    bool found = false;
+    meta.policy_layer_sizes =
+        read_metadata_int_array(root, "policy_layer_sizes", true, found, label);
+    meta.critic_layer_sizes =
+        read_metadata_int_array(root, "critic_layer_sizes", false, found, label);
+    meta.shared_head_layers = read_metadata_int_array(
+        root, "shared_head_layers", false, meta.has_shared_head_layers, label);
+    meta.activation = read_metadata_string(root, "activation", label);
+
+    const auto* ln = root.find("layer_norm");
+    const auto* add_ln = root.find("add_layer_norm");
+    if (ln == nullptr && add_ln == nullptr) {
+        throw std::runtime_error(
+            label + ": metadata missing required field 'layer_norm' (or 'add_layer_norm')");
+    }
+    if (ln != nullptr) {
+        if (!ln->is_bool()) {
+            throw std::runtime_error(
+                label + ": metadata field 'layer_norm' must be a boolean");
+        }
+        meta.layer_norm = ln->as_bool();
+    } else {
+        if (!add_ln->is_bool()) {
+            throw std::runtime_error(
+                label + ": metadata field 'add_layer_norm' must be a boolean");
+        }
+        meta.layer_norm = add_ln->as_bool();
+    }
+    meta.residual = read_metadata_bool(root, "residual", false, label);
+    meta.shared_head = read_metadata_bool(root, "shared_head", false, label);
+    meta.add_output_layer = read_metadata_bool(root, "add_output_layer", true, label);
+    if (const auto mode_str = read_optional_metadata_string(root, "mode", label)) {
+        meta.mode = *mode_str;
+    }
+    meta.normalize_obs = read_metadata_bool(root, "normalize_obs", false, label);
+    return meta;
 }
 
 } // namespace
@@ -361,6 +967,16 @@ uint64_t Model::param_count() const {
     return total;
 }
 
+std::vector<std::pair<std::string, torch::Tensor>> Model::seq_named_parameters() const {
+    std::vector<std::pair<std::string, torch::Tensor>> out;
+    const auto named = seq_->named_parameters();
+    out.reserve(named.size());
+    for (const auto& item : named.items()) {
+        out.emplace_back(item.key(), item.value());
+    }
+    return out;
+}
+
 Model* ModelSet::add(std::unique_ptr<Model> model) {
     if (!model) {
         throw std::invalid_argument("ModelSet::add received null model");
@@ -459,6 +1075,318 @@ std::vector<torch::Tensor> ModelSet::all_parameters() const {
         params.insert(params.end(), model_params.begin(), model_params.end());
     }
     return params;
+}
+
+PolicyWeightsMetadata load_policy_weights_npz(
+    const std::filesystem::path& npz_path,
+    ModelSet& models,
+    int64_t expected_obs_dim,
+    int64_t expected_num_actions,
+    const std::string& expected_mode)
+{
+    const std::string label = "policy npz '" + npz_path.string() + "'";
+    if (npz_path.empty()) {
+        throw std::runtime_error("load_policy_weights_npz: empty npz path");
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(npz_path, ec) ||
+        !std::filesystem::is_regular_file(npz_path, ec)) {
+        throw std::runtime_error(
+            "load_policy_weights_npz: file does not exist or is not a regular file: " +
+            npz_path.string());
+    }
+    std::string ext = npz_path.extension().string();
+    for (char& ch : ext) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (ext != ".npz") {
+        throw std::runtime_error(
+            "load_policy_weights_npz: expected a .npz file, got '" + npz_path.string() + "'");
+    }
+
+    std::ifstream ifs(npz_path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        throw std::runtime_error(
+            "load_policy_weights_npz: failed to open " + npz_path.string());
+    }
+    const std::streamoff file_size = ifs.tellg();
+    if (file_size <= 0) {
+        throw std::runtime_error(
+            "load_policy_weights_npz: empty or unreadable file " + npz_path.string());
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> file_bytes(static_cast<size_t>(file_size));
+    if (!ifs.read(reinterpret_cast<char*>(file_bytes.data()), file_size)) {
+        throw std::runtime_error(
+            "load_policy_weights_npz: failed to read " + npz_path.string());
+    }
+
+    const std::vector<ZipStoredEntry> zip_entries = read_stored_zip(file_bytes, label);
+
+    std::unordered_map<std::string, NpyView> arrays;
+    std::unordered_set<std::string> seen_keys;
+    std::string metadata_json;
+    bool has_metadata = false;
+    for (const auto& entry : zip_entries) {
+        const std::string& name = entry.name;
+        if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".npy") != 0) {
+            throw std::runtime_error(
+                label + ": unexpected ZIP entry '" + name +
+                "' (expected <key>.npy NumPy array entries)");
+        }
+        const std::string key = name.substr(0, name.size() - 4);
+        if (key.empty()) {
+            throw std::runtime_error(label + ": empty .npy entry key");
+        }
+        if (!seen_keys.insert(key).second) {
+            throw std::runtime_error(label + ": duplicate npz array key '" + key + "'");
+        }
+        NpyView view = parse_npy_entry(entry.data, entry.size, label + " entry '" + name + "'");
+        if (key == "metadata") {
+            if (!is_uint8_descr(view.descr)) {
+                throw std::runtime_error(
+                    label + ": metadata array has unsupported dtype '" + view.descr +
+                    "' (expected uint8 '|u1')");
+            }
+            if (view.shape.size() != 1) {
+                throw std::runtime_error(
+                    label + ": metadata array must be 1-D uint8, got shape " +
+                    format_int_vector(view.shape));
+            }
+            if (view.data_bytes != static_cast<size_t>(view.numel)) {
+                throw std::runtime_error(label + ": metadata array byte size mismatch");
+            }
+            metadata_json.assign(
+                reinterpret_cast<const char*>(view.data), view.data_bytes);
+            has_metadata = true;
+        } else {
+            arrays.emplace(key, std::move(view));
+        }
+    }
+    if (!has_metadata) {
+        throw std::runtime_error(label + ": missing 'metadata.npy' entry");
+    }
+
+    PolicyWeightsMetadata meta = parse_policy_metadata(metadata_json, label);
+
+    if (meta.obs_dim != expected_obs_dim) {
+        throw std::runtime_error(
+            label + ": metadata obs_dim mismatch: metadata=" +
+            std::to_string(meta.obs_dim) + ", expected=" +
+            std::to_string(expected_obs_dim));
+    }
+    if (meta.num_actions != expected_num_actions) {
+        throw std::runtime_error(
+            label + ": metadata num_actions mismatch: metadata=" +
+            std::to_string(meta.num_actions) + ", expected=" +
+            std::to_string(expected_num_actions));
+    }
+    if (!meta.mode.empty() && !expected_mode.empty() && meta.mode != expected_mode) {
+        throw std::runtime_error(
+            label + ": metadata mode mismatch: metadata='" + meta.mode +
+            "', expected='" + expected_mode + "'");
+    }
+    if (meta.normalize_obs) {
+        throw std::runtime_error(
+            label + ": metadata normalize_obs=true is not supported by "
+            "--init-policy-weights (observation normalization statistics are not "
+            "injected; export with normalize_obs=false)");
+    }
+
+    Model* const policy = models.get("policy");
+    if (policy == nullptr) {
+        throw std::runtime_error(label + ": active ModelSet has no 'policy' model");
+    }
+    Model* const shared = models.get("shared_head");
+    const bool has_shared = (shared != nullptr);
+    const ModelConfig& pcfg = policy->config();
+
+    if (meta.policy_layer_sizes != pcfg.layer_sizes) {
+        throw std::runtime_error(
+            label + ": metadata policy_layer_sizes mismatch: metadata=" +
+            format_int_vector(meta.policy_layer_sizes) + ", active model=" +
+            format_int_vector(pcfg.layer_sizes));
+    }
+    static constexpr std::array<const char*, 6> kSupportedActivations{
+        "relu", "leaky_relu", "sigmoid", "tanh", "silu", "gelu"};
+    if (std::find(
+            kSupportedActivations.begin(),
+            kSupportedActivations.end(),
+            meta.activation) == kSupportedActivations.end()) {
+        throw std::runtime_error(
+            label + ": metadata activation '" + meta.activation +
+            "' is not supported (expected relu|leaky_relu|sigmoid|tanh|silu|gelu)");
+    }
+    const std::string active_activation = activation_type_name(pcfg.activation_type);
+    if (meta.activation != active_activation) {
+        throw std::runtime_error(
+            label + ": metadata activation mismatch: metadata='" + meta.activation +
+            "', active policy activation='" + active_activation + "'");
+    }
+    if (meta.layer_norm != pcfg.add_layer_norm) {
+        throw std::runtime_error(
+            label + ": metadata layer_norm mismatch: metadata=" +
+            std::string(meta.layer_norm ? "true" : "false") +
+            ", active policy layer_norm=" +
+            std::string(pcfg.add_layer_norm ? "true" : "false"));
+    }
+    if (meta.residual != pcfg.residual) {
+        throw std::runtime_error(
+            label + ": metadata residual mismatch: metadata=" +
+            std::string(meta.residual ? "true" : "false") +
+            ", active policy residual=" +
+            std::string(pcfg.residual ? "true" : "false"));
+    }
+    if (!meta.add_output_layer) {
+        throw std::runtime_error(
+            label + ": metadata add_output_layer=false is not supported (policy "
+            "requires an output layer to produce action logits)");
+    }
+    if (meta.shared_head != has_shared) {
+        if (meta.shared_head) {
+            throw std::runtime_error(
+                label + ": metadata shared_head=true but active ModelSet has no "
+                "'shared_head' model (enable --shared-head to match the export)");
+        }
+        throw std::runtime_error(
+            label + ": metadata shared_head=false but active ModelSet has a "
+            "'shared_head' model (remove --shared-head or use an export that "
+            "includes shared_head weights)");
+    }
+    if (has_shared) {
+        const ModelConfig& scfg = shared->config();
+        if (scfg.activation_type != pcfg.activation_type) {
+            throw std::runtime_error(
+                label + ": active shared_head activation '" +
+                activation_type_name(scfg.activation_type) +
+                "' differs from policy activation '" + active_activation + "'");
+        }
+        if (scfg.add_layer_norm != meta.layer_norm) {
+            throw std::runtime_error(
+                label + ": metadata layer_norm does not match active shared_head "
+                "layer_norm");
+        }
+        if (scfg.residual != meta.residual) {
+            throw std::runtime_error(
+                label + ": metadata residual does not match active shared_head residual");
+        }
+        if (meta.has_shared_head_layers &&
+            meta.shared_head_layers != scfg.layer_sizes) {
+            throw std::runtime_error(
+                label + ": metadata shared_head_layers mismatch: metadata=" +
+                format_int_vector(meta.shared_head_layers) + ", active shared_head=" +
+                format_int_vector(scfg.layer_sizes));
+        }
+    }
+
+    struct PendingCopy {
+        torch::Tensor param;
+        torch::Tensor cpu_tensor;
+    };
+    std::vector<PendingCopy> pending;
+    std::unordered_set<std::string> expected_keys;
+    size_t total_params = 0;
+    for (const auto& [key, view] : arrays) {
+        (void)key;
+        (void)view;
+        ++total_params;
+    }
+    pending.reserve(total_params);
+
+    auto prepare_model = [&](Model* model, const char* prefix, size_t& count_out) {
+        const auto named = model->seq_named_parameters();
+        if (named.empty()) {
+            throw std::runtime_error(
+                label + ": model '" + model->name() + "' has no parameters to load");
+        }
+        for (const auto& [param_name, param] : named) {
+            const std::string npz_key = std::string(prefix) + param_name;
+            expected_keys.insert(npz_key);
+            const auto it = arrays.find(npz_key);
+            const std::vector<int64_t> pshape(param.sizes().begin(), param.sizes().end());
+            if (it == arrays.end()) {
+                throw std::runtime_error(
+                    label + ": missing parameter tensor '" + npz_key +
+                    "' for model '" + model->name() + "' (expected shape " +
+                    format_int_vector(pshape) + ")");
+            }
+            const NpyView& view = it->second;
+            if (!is_float32_descr(view.descr)) {
+                throw std::runtime_error(
+                    label + ": parameter '" + npz_key +
+                    "' has unsupported dtype '" + view.descr +
+                    "' (expected little-endian float32 '<f4')");
+            }
+            if (view.shape != pshape) {
+                throw std::runtime_error(
+                    label + ": parameter '" + npz_key + "' shape mismatch: npz=" +
+                    format_int_vector(view.shape) + ", model=" +
+                    format_int_vector(pshape));
+            }
+            const size_t expected_bytes = view.numel * sizeof(float);
+            if (view.numel != 0 &&
+                expected_bytes / sizeof(float) != view.numel) {
+                throw std::runtime_error(
+                    label + ": parameter '" + npz_key + "' byte size overflow");
+            }
+            if (view.data_bytes != expected_bytes) {
+                throw std::runtime_error(
+                    label + ": parameter '" + npz_key + "' data size mismatch: npz=" +
+                    std::to_string(view.data_bytes) + " bytes, expected=" +
+                    std::to_string(expected_bytes) + " bytes");
+            }
+            torch::Tensor cpu = torch::empty(
+                view.shape,
+                torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU));
+            if (expected_bytes > 0) {
+                std::memcpy(cpu.data_ptr<float>(), view.data, expected_bytes);
+            }
+            const float* vals = cpu.data_ptr<float>();
+            for (int64_t i = 0; i < static_cast<int64_t>(view.numel); ++i) {
+                if (!std::isfinite(vals[i])) {
+                    throw std::runtime_error(
+                        label + ": non-finite weight value in parameter '" +
+                        npz_key + "' at flat index " + std::to_string(i));
+                }
+            }
+            pending.push_back(PendingCopy{param, std::move(cpu)});
+            ++count_out;
+        }
+    };
+
+    prepare_model(policy, "policy.", meta.policy_tensor_count);
+    if (has_shared) {
+        prepare_model(shared, "shared_head.", meta.shared_head_tensor_count);
+    }
+
+    for (const auto& [key, view] : arrays) {
+        (void)view;
+        if (expected_keys.find(key) == expected_keys.end()) {
+            if (key.rfind("policy.", 0) == 0 ||
+                key.rfind("shared_head.", 0) == 0) {
+                throw std::runtime_error(
+                    label + ": unexpected extra parameter tensor '" + key +
+                    "' not present in the active model topology");
+            }
+            throw std::runtime_error(
+                label + ": unexpected npz array key '" + key +
+                "' (expected 'policy.<param>' or 'shared_head.<param>')");
+        }
+    }
+    if (meta.policy_tensor_count == 0 ||
+        (has_shared && meta.shared_head_tensor_count == 0)) {
+        throw std::runtime_error(label + ": no parameter tensors matched active models");
+    }
+
+    std::optional<c10::cuda::CUDAGuard> cuda_guard;
+    if (policy->device().is_cuda()) {
+        cuda_guard.emplace(policy->device().index());
+    }
+    torch::NoGradGuard no_grad;
+    for (const auto& item : pending) {
+        item.param.copy_(item.cpu_tensor);
+    }
+    return meta;
 }
 
 MaskedCategorical masked_log_probs(

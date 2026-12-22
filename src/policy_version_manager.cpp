@@ -1202,6 +1202,10 @@ GuardEvalResult PolicyVersionManager::run_guard_eval(
     std::vector<uint8_t> h_reset(static_cast<size_t>(n_envs), 0U);
     std::vector<uint8_t> h_goal(static_cast<size_t>(n_envs), 0U);
     std::vector<uint8_t> h_scoring(static_cast<size_t>(n_envs), 0U);
+    std::vector<uint32_t> h_touches(static_cast<size_t>(n_envs * c_per_env), 0U);
+    std::vector<float> h_ball_z(static_cast<size_t>(n_envs), 0.0f);
+    uint64_t total_touches_guard = 0U;
+    uint64_t aerial_touches_guard = 0U;
     uint32_t wins = 0U;
     uint32_t losses = 0U;
     uint32_t draws = 0U;
@@ -1295,7 +1299,35 @@ GuardEvalResult PolicyVersionManager::run_guard_eval(
             static_cast<size_t>(n_envs) * sizeof(uint8_t),
             cudaMemcpyDeviceToHost,
             stream));
+        GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+            h_touches.data(),
+            guard_env_set_->delta_touches(),
+            static_cast<size_t>(n_envs * c_per_env) * sizeof(uint32_t),
+            cudaMemcpyDeviceToHost,
+            stream));
+        GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+            h_ball_z.data(),
+            guard_env_set_->sim_context().GetBallState().pos_z,
+            static_cast<size_t>(n_envs) * sizeof(float),
+            cudaMemcpyDeviceToHost,
+            stream));
         GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        for (size_t e = 0; e < completed.size(); ++e) {
+            const float ball_z = h_ball_z[e];
+            for (int64_t k = 0; k < c_per_env; ++k) {
+                const uint32_t t =
+                    h_touches[static_cast<size_t>(e) * static_cast<size_t>(c_per_env) +
+                              static_cast<size_t>(k)];
+                if (t == 0U) {
+                    continue;
+                }
+                total_touches_guard += static_cast<uint64_t>(t);
+                if (ball_z >= 250.0f) {
+                    aerial_touches_guard += static_cast<uint64_t>(t);
+                }
+            }
+        }
 
         for (size_t e = 0; e < completed.size(); ++e) {
             if (completed[e] >= quota[e]) {
@@ -1337,6 +1369,7 @@ GuardEvalResult PolicyVersionManager::run_guard_eval(
     result.wins = wins;
     result.losses = losses;
     result.draws = draws;
+    result.steps_executed = static_cast<uint64_t>(loop_steps);
     result.win_rate = (counted_episodes > 0U)
         ? static_cast<float>(
               (static_cast<double>(wins) + 0.5 * static_cast<double>(draws)) /
@@ -1354,6 +1387,14 @@ GuardEvalResult PolicyVersionManager::run_guard_eval(
     result.mechanical_goal_pct = (counters.total_goals > 0U)
         ? 100.0 * static_cast<double>(counters.mechanical_goals) /
               static_cast<double>(counters.total_goals)
+        : 0.0;
+    result.touches = total_touches_guard;
+    result.aerial_touches = aerial_touches_guard;
+    result.touches_per_min =
+        static_cast<double>(total_touches_guard) / sim_minutes;
+    result.aerial_touch_pct = (total_touches_guard > 0U)
+        ? 100.0 * static_cast<double>(aerial_touches_guard) /
+              static_cast<double>(total_touches_guard)
         : 0.0;
 
     const auto& gcfg = config_.guard_eval;

@@ -105,6 +105,11 @@ public:
     [[nodiscard]] const torch::optim::Optimizer& optimizer() const noexcept { return *optim_; }
     [[nodiscard]] uint64_t param_count() const;
 
+    // Parameters of the underlying torch::nn::Sequential keyed exactly as
+    // Sequential::named_parameters() (e.g. "0.weight", "2.linear.weight").
+    // Used by the frozen .npz policy weight loader (--init-policy-weights).
+    [[nodiscard]] std::vector<std::pair<std::string, torch::Tensor>> seq_named_parameters() const;
+
 private:
     std::string name_;
     ModelConfig config_{};
@@ -152,6 +157,55 @@ public:
 private:
     std::map<std::string, std::unique_ptr<Model>> models_;
 };
+
+// Phase 5B: parsed metadata of a BC/IL policy export `.npz`
+// (format "gigalearn-cuda-policy-npz", version 1). See tools/imit/contracts.py.
+struct PolicyWeightsMetadata {
+    std::string format;
+    int64_t version = 0;
+    int64_t obs_dim = 0;
+    int64_t num_actions = 0;
+    std::vector<int64_t> policy_layer_sizes;
+    std::vector<int64_t> critic_layer_sizes;
+    std::vector<int64_t> shared_head_layers;
+    bool has_shared_head_layers = false;
+    std::string activation;
+    bool layer_norm = false;
+    bool residual = false;
+    bool shared_head = false;
+    bool add_output_layer = true;
+    std::string mode;
+    bool normalize_obs = false;
+    size_t policy_tensor_count = 0;
+    size_t shared_head_tensor_count = 0;
+};
+
+// Loads an uncompressed `.npz` policy bundle into the "policy" (and, when
+// present/required, "shared_head") models of `models`.
+//
+// - The archive must be a ZIP with stored (method 0, unencrypted) entries only;
+//   the End-Of-Central-Directory record and central directory are parsed
+//   explicitly (ZIP64 is rejected). Each entry is a NumPy `.npy` v1/v2/v3 array:
+//   float32 weights (`<f4`, little-endian, `fortran_order: false`) keyed
+//   `policy.<seq_key>` / `shared_head.<seq_key>`, plus a uint8 1-D `metadata`
+//   entry holding UTF-8 JSON.
+// - Metadata is validated against `expected_obs_dim`, `expected_num_actions`,
+//   the optional `expected_mode` (compared only when both are non-empty), and
+//   the active "policy"/"shared_head" ModelConfig topology (layer widths,
+//   activation, LayerNorm, residual, shared-head presence, add_output_layer).
+//   `normalize_obs=true` in metadata is rejected because observation
+//   normalization statistics are not injected by this loader.
+// - Weight keys must match the model's Sequential parameter names exactly
+//   (missing/extra keys, dtype mismatches, shape mismatches, non-finite values
+//   and corrupted ZIP entries all throw std::runtime_error). Loading is
+//   all-or-nothing and copies in-place under torch::NoGradGuard so parameter
+//   storage/addresses are preserved.
+[[nodiscard]] PolicyWeightsMetadata load_policy_weights_npz(
+    const std::filesystem::path& npz_path,
+    ModelSet& models,
+    int64_t expected_obs_dim,
+    int64_t expected_num_actions,
+    const std::string& expected_mode = "");
 
 struct MaskedCategorical {
     torch::Tensor log_probs;

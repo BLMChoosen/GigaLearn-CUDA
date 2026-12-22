@@ -21,11 +21,13 @@
 
 </div>
 
-> **Current Status — `v1.1.0` + Phase 5A (Freestyle Architecture, Device Detectors, Guard Eval & Supervisor):**
+> **Current Status — `v1.1.0` + Phase 5A (Freestyle Architecture, Device Detectors, Guard Eval & Supervisor) + Phase 5B Stage 1 Imitation addendum below:**
 > `GigaLearn-CUDA v1.0.0` completed the full pure-GPU RL stack on a caller-owned `cudaStreamNonBlocking` stream (`CUDA 13.4`, `sm_120`, LibTorch `2.16.0+cu134`): monolithic 1-step CUDA Graph rollout capture (`--cuda-graph`), Tensor Core mixed precision (`--amp fp16|bf16`), GPU `PolicyVersionManager` self-play & ELO tracking (`--self-play --elo`), native C++ `RocketSimVis` UDP streaming (`--render-env`, zero `pybind11`), and GitHub Actions CI (`.github/workflows/ci.yml`). **`v1.1.0`** adds the SSL harness: GPU aerial curriculum mutators (`shot_striker`, `save_defense`, `aerial`, `air_dribble`, `double_tap`, `wall_play`, `weighted`), `ReplayStateSetter` (`GLR1` flat binary + `tools/prepare_replays.py`), extra fused rewards (`air_touch`, `air_dribble`, `ball_speed`, `boost_pickup`, `save_boost`, `demo`, `zero_sum`, `team_spirit`), configurable sized/LayerNorm networks, dynamic `config.json` with strict C++ clamp/hot-reload, rich reward-invariant `metrics.jsonl`, `tools/supervisor.py` (cooldown + auto-rollback, dry-run/rule/LLM), Linux presets + POSIX sockets + `device_id` + optional NCCL multi-GPU (`--rank/--local-rank/--world-size`). **Phase 5A** (on top of `v1.1.0`) adds SiLU/GELU activations, explicit policy/critic widths (`--hidden-dims`/`--critic-dims`), width-preserving residual blocks (`--residual`), PPO LR schedules (`--lr-schedule constant|linear|cosine`, `--lr-final`), separate policy/critic/shared-head LRs and `--freeze-policy-updates`, 3 new mechanical curriculum setters (13 mutators total), always-on device-side freestyle detectors + 9 `metrics.jsonl` keys, opt-in deterministic 100-episode guard evaluation (`--guard-eval`) with `guard_*` metrics, and supervisor guard rollback (`--rollback-guard-drop`, default >15% relative drop). Defaults stay checkpoint-compatible (`256x256` Tanh, `residual=false`, constant LR). On NVIDIA GeForce RTX 5060 (`sm_120`):
 > - **Rollout Throughput (`gigalearn_cuda_bench`, `N=4096`, `tick_skip=8`, `--cuda-graph`):** **`5,569,308` env/s** (`11.14M` agent/s, `44.55M` ticks/s) in `1v1` (**`3.53x`** vs `RLGym-CUDA` eager, **`1.10x`** vs `RLGym-CUDA` 3-segment graph) and **`2,572,706` env/s** (`10.29M` agent/s) in `2v2` (**`1.72x`** vs `RLGym-CUDA` eager, **`1.02x`** vs `RLGym-CUDA` 3-segment graph).
 > - **Pure-GPU PPO (`gigalearn_cuda_train`):** **`609,354` overall agent/s** (`34.416 s`, `26,126` goals, **`2,055,380` `sps_env`**) in `1v0` (`20.97M` steps) with `--cuda-graph --amp bf16` (**~3.21x** faster than `RLGym-CUDA`'s `~180k–190k` agent/s in `123 s`), and **`628,548` overall agent/s** (`13.346 s`, `737,701` peak `sps_train`) in `1v1` (`8.39M` steps) with `--cuda-graph` (**~3.31x** vs `RLGym-CUDA`), with flat VRAM (`55.2 MiB` / `63.8 MiB`) and `0 NaN/Inf`.
 > - **Linux/multi-GPU note:** Linux presets (default `sm_89`; override `CMAKE_CUDA_ARCHITECTURES` for other GPU architectures) and NCCL paths are compile-verified in hosted Linux CI; run `ctest` on the target machine before long runs. See [docs/DEPLOY_LINUX_MULTIGPU.md](docs/DEPLOY_LINUX_MULTIGPU.md).
+
+> **Phase 5B Addendum — Stage 1 Imitation (offline replay dataset + inverse-dynamics pseudo-labels + Behavioral Cloning):** replays decoded by `rrrocket` contain physical states but **no player control inputs** (`ReplicatedSteer`/`ReplicatedThrottle` exist only as object names), so Phase 5B adds an offline Linux/L40S pipeline that labels simulator transitions (`IDG1`), trains an inverse-dynamics model, pseudo-labels replays (`RLD1` → `PSL1`), and trains a BC policy exported as a portable `.npz`. The C++ trainer gains `--init-policy-weights`, `--eval-only`, and `--eval-report`; Stage 2 configs (`configs/stage2_1v1.json`, `configs/stage2_2v2.json`) provide a 60% setup / 40% normal curriculum handoff, and the RLBot-CUDA bridge reads/exports the Phase 5A architecture (SiLU/GELU, residual blocks, variable widths, portable `.npz`). See [docs/PHASE5B_IMITATION.md](docs/PHASE5B_IMITATION.md), [docs/PHASE5B_RUNBOOK.md](docs/PHASE5B_RUNBOOK.md), and [ADR-010](docs/DECISIONS.md#adr-010-phase-5b--inverse-dynamics-pseudo-labels--behavioral-cloning-stage-1-with-observation-contract); local Windows smoke numbers are recorded in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#phase-5b---imitation-pipeline-measurements); L40S Gate 5B-1/5B-2 runs remain pending server execution ([docs/PHASE5B_RUNBOOK.md](docs/PHASE5B_RUNBOOK.md)).
 
 ---
 
@@ -173,6 +175,89 @@ python tools\supervisor.py --mode rule --rollback-guard-drop 0.15 `
 
 ---
 
+## Phase 5B (Stage 1 Imitation) — Replay Dataset, Inverse-Dynamics Pseudo-Labels & BC
+
+Replays decoded by `rrrocket` contain physics states but **no player control inputs**
+(`TAGame.Vehicle_TA:ReplicatedSteer`/`ReplicatedThrottle` appear only as object/property names), so
+direct supervised `(obs → action)` learning from replays is impossible. Phase 5B solves this with
+**inverse-dynamics pseudo-labeling trained on simulator transitions + Behavioral Cloning**, with a
+quality gate and a documented state-only fallback. All dataset work runs on the Linux/L40S server;
+the local workstation uses only the 300 existing replays for smoke tests.
+
+- **Frozen formats (`tools/imit/contracts.py`, source of truth):** shared container 16-byte-aligned
+  envelope `<4sII` + JSON header + little-endian payload for `RLD1` (15 Hz states `9+14*C` floats,
+  phases, category bitmask, oversample weights, episodes, replay hashes), `IDG1` (per env-step agent
+  transitions `states`/`next_states`/`actions[0..89]`/`mutator_id`/`agent_idx`), `PSL1` (per
+  `(state, agent)` row: float16 `probs[.,90]`, `top1`, `confidence`, `entropy`, `valid`), plus an
+  uncompressed `.npz` policy bundle (`policy.*`, optional `shared_head.*`, JSON `metadata` v1).
+  Category definitions/thresholds mirror `mechanic_detector.cuh` where geometric constants exist;
+  oversampling defaults are 1.5x–2.5x (aerial/dense 2.5x). Full contract:
+  [docs/PHASE5B_IMITATION.md](docs/PHASE5B_IMITATION.md).
+- **Offline pipeline (W1–W3):** `tools/download_replays.py` (Kaggle public API, server-side,
+  resume, license "Unknown"), `tools/replay_dataset.py` (+ curated `GLR1` export),
+  `gigalearn_cuda_id_data` (`TORCH=OFF` C++/CUDA `IDG1` generator using `GpuEnvSet` + 13 mutators),
+  `tools/imit/train_id.py`, `tools/imit/label_replays.py`, `tools/imit/obs_replay.py` (Python
+  `DefaultObs` port, `51+19*C`), `tools/imit/train_bc.py`, `tools/imit/evaluate_bc.py`.
+- **ID gate (provisional W0):** held-out top-1 `>= 0.65` global and `>= 0.60` aerial, or top-3
+  `>= 0.85`; recorded in `id_ckpt/metrics.json` as `global_top1`/`val.top1`, `aerial_top1`,
+  `global_top3`/`val.top3`, `gate_passed` (convenience bool: global top-1 or top-3) and
+  `gate_aerial_passed` (aerial top-1 threshold). Gate 5B-1 requires the full formula (top-3 OR
+  global top-1 + aerial top-1).
+  If it fails, the fallback is state-only replay pretraining with filtered `GLR1` +
+  `ReplayStateSetter` and direct RL (documented in the runbook).
+- **Observation contract (D3):** replay-missing fields default deterministically — boost pads all
+  zeros/inactive; `prev_action` zeros at episode start else teacher-forced previous pseudo-label
+  top-1 action row; `is_on_ground = car_z <= 35`; `air_time_since_jump` accumulated consecutive
+  airborne time capped at `2.0 s`; `has_flipped`/`has_double_jumped`/`is_demoed` false;
+  `has_flip_or_jump = is_on_ground or (not flipped and not double_jumped and air_time < 1.25)`.
+  The replay→simulator gap is measured via `--eval-only`.
+- **Native integration (W4):** `--init-policy-weights <bc_ckpt/policy.npz>` (topology/metadata
+  validated against the active model; mutually exclusive with `--resume`), `--eval-only` (requires
+  `--guard-eval`; no PPO updates, deterministic guard eval) and `--eval-report <json>` (requires
+  `--eval-only`). Schema: [docs/CONFIG_SCHEMA.md](docs/CONFIG_SCHEMA.md).
+- **Stage 2 handoff (W4):** `configs/stage2_1v1.json` / `configs/stage2_2v2.json` provide a
+  setup-heavy mixed curriculum allocating **0.60 setups / 0.40 normal** across the 13 mutators
+  (`aerial`, `air_dribble`, `double_tap`, `wall_play`, `wall_air_dribble`, `backboard_double_tap`,
+  `hood_flick_musty` = 0.60; `kickoff`, `fuzzed_kickoff`, `random`, `shot_striker`, `save_defense`,
+  `replay` = 0.40) with `policy_lr: 1e-5`, `critic_lr: 3e-4`.
+  Run with `--config <run copy>`, `--freeze-policy-updates N`, `--policy-lr 1e-5 --critic-lr 3e-4`,
+  `--guard-eval`, and `tools/supervisor.py`.
+- **RLBot-CUDA bridge:** updated to read/export Phase 5A/5B architecture policies (`silu`/`gelu`,
+  residual blocks, variable layer widths, portable `.npz`) while keeping legacy checkpoints
+  compatible; see ADR-010.
+- **L40S deploy, setup & CI:** `tools/setup_linux_server.sh --with-imitation` verifies the Python
+  venv (`numpy`, `pytest`, `rrrocket`), prints versions, checks disk/RAM, and installs a PyTorch
+  wheel only when explicitly requested (`--torch-wheel <spec>`, `--torch-index-url <url>`, or
+  `IMIT_TORCH_SPEC`). CI adds a CPU `python-tests` job (`pytest tests/python`). Step-by-step L40S
+  commands + Gate 5B-1/5B-2 checklists: [docs/PHASE5B_RUNBOOK.md](docs/PHASE5B_RUNBOOK.md).
+- **Dataset license:** "Unknown" — confirm intended use before redistributing replays or derived
+  artifacts/checkpoints.
+
+```bash
+# Linux/L40S dry-run (2k 1v1 replays; see the runbook for full commands and gates)
+./tools/setup_linux_server.sh --skip-apt --skip-cuda --with-imitation
+source ~/.venvs/gigalearn/bin/activate
+python tools/imit/train_id.py --data data/idg1_1v1 --out id_ckpt --epochs 5 --amp bf16
+python tools/imit/label_replays.py --dataset data/rld1_1v1_2k --id-checkpoint id_ckpt --out data/psl_1v1_2k
+python tools/imit/train_bc.py --config configs/stage1_bc_1v1.json --dataset data/rld1_1v1_2k \
+  --pseudo data/psl_1v1_2k --out bc_ckpt --amp bf16
+gigalearn_cuda_train --mode 1v1 --num-envs 128 --rollout-steps 16 --total-steps 4096 \
+  --hidden-dims 1024,1024,512,512 --activation silu --layer-norm --residual \
+  --eval-only --guard-eval --guard-episodes 16 --init-policy-weights bc_ckpt/policy.npz \
+  --eval-report runs/eval_bc.json
+```
+
+> **Status note:** Phase 5B W1-W5 are implemented and verified locally (Windows): `ctest` `5/5`
+> (`TORCH=OFF`) and `9/9` (`TORCH=ON`, incl. `gigalearn_cuda_phase5b_torch`), `pytest tests/python`
+> `70 passed`, RLBot-CUDA bridge `57 passed / 1 skipped`. The end-to-end local smoke on the existing
+> 300-replay sample (no dataset download; CPU PyTorch) recorded real throughput/ID/PSL1/BC/`--eval-only`
+> numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#phase-5b---imitation-pipeline-measurements); the
+> tiny CPU ID spike did not pass the provisional gate (`gate_passed=false`), so the L40S Gate 5B-1/5B-2
+> runs (and state-only fallback decision) remain pending server execution via
+> [docs/PHASE5B_RUNBOOK.md](docs/PHASE5B_RUNBOOK.md).
+
+---
+
 ## Release `v1.1.0` + Phase 5A & CTest Summary
 
 Verified on `NVIDIA GeForce RTX 5060` (`sm_120`, Driver `621.24`, CUDA `13.4`, VS `18.9.2`, LibTorch `2.16.0+cu134`):
@@ -282,9 +367,11 @@ GigaLearn-CUDA/
 │   ├── ARCHITECTURE_MAPPING.md    # Verified 1:1 symbol map: GigaLearn-Original <-> RocketSim-CUDA + Phase 5A modules
 │   ├── BENCHMARKS.md              # Phase 1–4 results + Phase 5A regression notes/results + sanitizer evidence
 │   ├── CONFIG_SCHEMA.md           # config.json schema, CLI/PPO options, metrics.jsonl, guard eval, GLR1
-│   ├── DECISIONS.md               # ADRs (ADR-001..ADR-009 covering Phase 0 through Phase 5A)
+│   ├── DECISIONS.md               # ADRs (ADR-001..ADR-010 covering Phase 0 through Phase 5B)
 │   ├── DEPLOY_LINUX_MULTIGPU.md   # Linux/NVIDIA multi-GPU deployment, NCCL & supervisor guide
-│   ├── ENVIRONMENT.md             # Audited toolchain, LibTorch 2.16+cu134, CMake presets & DLLs
+│   ├── ENVIRONMENT.md             # Audited toolchain, LibTorch 2.16+cu134, CMake presets, L40S/PyTorch offline stack
+│   ├── PHASE5B_IMITATION.md       # Phase 5B formats (RLD1/IDG1/PSL1/.npz), obs contract, thresholds, gate/fallback
+│   ├── PHASE5B_RUNBOOK.md         # L40S step-by-step dataset/ID/BC/eval runbook, gates & cleanup
 │   ├── SKILLS.md                  # 1:1 inventory of all 18 installed skills
 │   ├── SUPERVISOR_PROMPT.md       # LLM supervisor prompt, PARAM_BOUNDS & JSON response schema
 │   └── example_config.json        # Schema-compatible sample dynamic config (incl. Phase 5A keys)
@@ -364,7 +451,9 @@ GigaLearn-CUDA/
 - **[Linux Multi-GPU Deploy (`docs/DEPLOY_LINUX_MULTIGPU.md`)](docs/DEPLOY_LINUX_MULTIGPU.md)** - Linux (Ubuntu 22.04/24.04), 1..N NVIDIA GPUs, LibTorch CUDA 13.4, NCCL, supervisor, and `tools/setup_linux_server.sh`.
 - **[Environment & Toolchain Audit (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)** — Verified MSVC/CUDA/CMake/Ninja/RTX 5060 versions, standalone `2.16.0+cu134` LibTorch setup, `RLGym-CUDA\.venv` CUDA 12.8 ABI incompatibility analysis, CMake target isolation, and `RocketSim-CUDA` consumption details.
 - **[Architecture & Symbol Mapping (`docs/ARCHITECTURE_MAPPING.md`)](docs/ARCHITECTURE_MAPPING.md)** — Symbol-verified 1:1 mapping from `GigaLearn-Original` (`GGL` and `RLGC`) to `RocketSim-CUDA` SoA pointers (`SimContext`, `BallStateSoA`, `CarStateSoA`, `ArenaStateSoA`, `CarControlsSoA`, `GameEventTracker*`), `RLGym-CUDA` GPU lessons, and Phase 5A modules (detectors, guard eval, models/PPO, 13 mutators, packed config).
-- **[Architecture Decision Records (`docs/DECISIONS.md`)](docs/DECISIONS.md)** — ADRs (`ADR-001` through `ADR-009`) covering the C++20/CUDA/LibTorch stack, `RocketSim-CUDA` integration, caller-owned `cudaStream_t`, monolithic CUDA Graph capture, mixed-precision `bf16`/`fp16`, native `RocketSimVis` + `PolicyVersionManager`, Phase 5A freestyle/detector/guard/supervisor decisions, and RLBot-CUDA bridge compatibility.
+- **[Architecture Decision Records (`docs/DECISIONS.md`)](docs/DECISIONS.md)** — ADRs (`ADR-001` through `ADR-010`) covering the C++20/CUDA/LibTorch stack, `RocketSim-CUDA` integration, caller-owned `cudaStream_t`, monolithic CUDA Graph capture, mixed-precision `bf16`/`fp16`, native `RocketSimVis` + `PolicyVersionManager`, Phase 5A freestyle/detector/guard/supervisor decisions, RLBot-CUDA bridge compatibility, and Phase 5B inverse-dynamics/BC imitation + observation contract.
+- **[Phase 5B Imitation (`docs/PHASE5B_IMITATION.md`)](docs/PHASE5B_IMITATION.md)** — Replay premise (no player inputs), architecture W0–W6, frozen `RLD1`/`IDG1`/`PSL1`/`.npz` formats, replay observation contract, category thresholds/oversampling, inverse-dynamics gate + state-only fallback, Stage 2 handoff, risks R1–R9 and dataset license note.
+- **[Phase 5B L40S Runbook (`docs/PHASE5B_RUNBOOK.md`)](docs/PHASE5B_RUNBOOK.md)** — Server environment prep, disk/time estimates, copy-paste commands for the 1v1 dry-run (Gate 5B-1) and full scale (Gate 5B-2), ID gate spike/fallback, config notes and cleanup policy.
 - **[Project-Scoped Skills Inventory (`docs/SKILLS.md`)](docs/SKILLS.md)** — 1:1 inventory of all 18 skills in `.agents/skills/` and `skills-lock.json`.
 
 ---
