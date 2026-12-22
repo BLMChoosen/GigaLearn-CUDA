@@ -45,15 +45,15 @@ jobs:
         shell: powershell
         run: choco install ninja -y --no-progress
 
-      - name: Install CUDA Toolkit (nvcc + cudart + crt headers)
+      - name: Install CUDA Toolkit (nvcc + cudart + crt headers + NVVM/cicc)
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: "13.2.0"
           method: "network"
-          # CUDA 13 moved crt/host_config.h + crt/host_defines.h into the separate
-          # "crt" subpackage; without it nvcc cannot preprocess cuda_runtime.h
-          # (Jimver/cuda-toolkit issue #437).
-          sub-packages: '["nvcc", "cudart", "crt"]'
+          # CUDA 13 split the toolkit into fine-grained subpackages: crt owns
+          # crt/host_config.h + crt/host_defines.h (Jimver issue #437) and nvvm
+          # owns nvvm/bin/cicc.exe, which nvcc invokes during device compilation.
+          sub-packages: '["nvcc", "cudart", "crt", "nvvm"]'
 
       - name: Configure Core (GIGALEARN_ROCKETSIM_MODE=OFF, GIGALEARN_ENABLE_TORCH=OFF)
         shell: powershell
