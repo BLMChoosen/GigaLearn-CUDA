@@ -549,6 +549,38 @@ std::string JsonValue::dump(bool pretty, int indent) const {
 
 } // namespace json
 
+PoolSampling parse_pool_sampling(const std::string& name) {
+    if (name == "uniform") {
+        return PoolSampling::Uniform;
+    }
+    if (name == "elo") {
+        return PoolSampling::Elo;
+    }
+    if (name == "latest") {
+        return PoolSampling::Latest;
+    }
+    if (name == "weighted") {
+        return PoolSampling::Weighted;
+    }
+    throw std::invalid_argument(
+        "Invalid pool_sampling value '" + name +
+        "' (expected uniform|elo|latest|weighted)");
+}
+
+const char* pool_sampling_name(PoolSampling sampling) noexcept {
+    switch (sampling) {
+    case PoolSampling::Uniform:
+        return "uniform";
+    case PoolSampling::Elo:
+        return "elo";
+    case PoolSampling::Latest:
+        return "latest";
+    case PoolSampling::Weighted:
+        return "weighted";
+    }
+    return "uniform";
+}
+
 namespace {
 
 template <typename T>
@@ -728,6 +760,20 @@ void clamp_dynamic_config(DynamicConfig& cfg) {
     rw.demoed_scale = clamp_finite(rw.demoed_scale, -10.0f, 10.0f, "reward_weights.demoed_scale");
     rw.team_spirit = clamp_finite(rw.team_spirit, 0.0f, 1.0f, "reward_weights.team_spirit");
     rw.opponent_scale = clamp_finite(rw.opponent_scale, 0.0f, 2.0f, "reward_weights.opponent_scale");
+    rw.flip_reset = clamp_finite(rw.flip_reset, 0.0f, 100.0f, "reward_weights.flip_reset");
+    rw.double_tap = clamp_finite(rw.double_tap, 0.0f, 100.0f, "reward_weights.double_tap");
+    rw.double_tap_goal = clamp_finite(
+        rw.double_tap_goal, 0.0f, 100.0f, "reward_weights.double_tap_goal");
+    rw.musty_flick = clamp_finite(rw.musty_flick, 0.0f, 100.0f, "reward_weights.musty_flick");
+    rw.mechanical_goal = clamp_finite(
+        rw.mechanical_goal, 0.0f, 100.0f, "reward_weights.mechanical_goal");
+    rw.air_time = clamp_finite(rw.air_time, 0.0f, 100.0f, "reward_weights.air_time");
+
+    cfg.penalty_weights.spin_without_touch = clamp_finite(
+        cfg.penalty_weights.spin_without_touch,
+        0.0f,
+        100.0f,
+        "penalty_weights.spin_without_touch");
 
     auto& ppo = cfg.ppo;
     ppo.lr = clamp_finite(ppo.lr, 1e-6, 1e-2, "ppo.lr");
@@ -758,6 +804,7 @@ void clamp_dynamic_config(DynamicConfig& cfg) {
     sp.snapshot_interval = std::clamp<int64_t>(sp.snapshot_interval, 1000, 100000000);
     sp.timeout_seconds = clamp_finite(sp.timeout_seconds, 2.0f, 600.0f, "self_play.timeout_seconds");
     sp.no_touch_timeout = clamp_finite(sp.no_touch_timeout, 0.0f, 120.0f, "self_play.no_touch_timeout");
+    sp.pool_fraction = clamp_finite(sp.pool_fraction, 0.0f, 1.0f, "self_play.pool_fraction");
 }
 
 DynamicConfig parse_dynamic_config_json(const std::string& json_str) {
@@ -816,6 +863,17 @@ DynamicConfig parse_dynamic_config_json(const std::string& json_str) {
         read_bool_field(*rw_obj, "zero_sum", rw.zero_sum);
         read_float_field(*rw_obj, "team_spirit", rw.team_spirit);
         read_float_field(*rw_obj, "opponent_scale", rw.opponent_scale);
+        read_float_field(*rw_obj, "flip_reset", rw.flip_reset);
+        read_float_field(*rw_obj, "double_tap", rw.double_tap);
+        read_float_field(*rw_obj, "double_tap_goal", rw.double_tap_goal);
+        read_float_field(*rw_obj, "musty_flick", rw.musty_flick);
+        read_float_field(*rw_obj, "mechanical_goal", rw.mechanical_goal);
+        read_float_field(*rw_obj, "air_time", rw.air_time);
+    }
+
+    if (const auto* pw_obj = require_object_if_present(root, "penalty_weights")) {
+        auto& pw = cfg.penalty_weights;
+        read_float_field(*pw_obj, "spin_without_touch", pw.spin_without_touch);
     }
 
     if (const auto* ppo_obj = require_object_if_present(root, "ppo")) {
@@ -840,6 +898,10 @@ DynamicConfig parse_dynamic_config_json(const std::string& json_str) {
         read_int64_field(*sp_obj, "snapshot_interval", sp.snapshot_interval);
         read_float_field(*sp_obj, "timeout_seconds", sp.timeout_seconds);
         read_float_field(*sp_obj, "no_touch_timeout", sp.no_touch_timeout);
+        read_float_field(*sp_obj, "pool_fraction", sp.pool_fraction);
+        if (const auto* v = sp_obj->find("pool_sampling")) {
+            sp.pool_sampling = parse_pool_sampling(v->as_string());
+        }
     }
 
     if (const auto* net_obj = require_object_if_present(root, "network")) {
@@ -941,7 +1003,21 @@ std::string serialize_dynamic_config_json(const DynamicConfig& cfg, bool pretty)
         rw.emplace("zero_sum", json::JsonValue(cfg.reward_weights.zero_sum));
         rw.emplace("team_spirit", json::JsonValue(float_for_json(cfg.reward_weights.team_spirit)));
         rw.emplace("opponent_scale", json::JsonValue(float_for_json(cfg.reward_weights.opponent_scale)));
+        rw.emplace("flip_reset", json::JsonValue(float_for_json(cfg.reward_weights.flip_reset)));
+        rw.emplace("double_tap", json::JsonValue(float_for_json(cfg.reward_weights.double_tap)));
+        rw.emplace("double_tap_goal", json::JsonValue(float_for_json(cfg.reward_weights.double_tap_goal)));
+        rw.emplace("musty_flick", json::JsonValue(float_for_json(cfg.reward_weights.musty_flick)));
+        rw.emplace("mechanical_goal", json::JsonValue(float_for_json(cfg.reward_weights.mechanical_goal)));
+        rw.emplace("air_time", json::JsonValue(float_for_json(cfg.reward_weights.air_time)));
         root.emplace("reward_weights", json::JsonValue(std::move(rw)));
+    }
+
+    {
+        json::JsonValue::Object pw;
+        pw.emplace(
+            "spin_without_touch",
+            json::JsonValue(float_for_json(cfg.penalty_weights.spin_without_touch)));
+        root.emplace("penalty_weights", json::JsonValue(std::move(pw)));
     }
 
     {
@@ -979,6 +1055,10 @@ std::string serialize_dynamic_config_json(const DynamicConfig& cfg, bool pretty)
         sp.emplace("snapshot_interval", json::JsonValue(cfg.self_play.snapshot_interval));
         sp.emplace("timeout_seconds", json::JsonValue(float_for_json(cfg.self_play.timeout_seconds)));
         sp.emplace("no_touch_timeout", json::JsonValue(float_for_json(cfg.self_play.no_touch_timeout)));
+        sp.emplace("pool_fraction", json::JsonValue(float_for_json(cfg.self_play.pool_fraction)));
+        sp.emplace(
+            "pool_sampling",
+            json::JsonValue(pool_sampling_name(cfg.self_play.pool_sampling)));
         root.emplace("self_play", json::JsonValue(std::move(sp)));
     }
 
@@ -1084,6 +1164,15 @@ PackedDynamicConfig pack_dynamic_config(
     out.reward_demoed_scale = cfg.reward_weights.demoed_scale;
     out.reward_team_spirit = cfg.reward_weights.team_spirit;
     out.reward_opponent_scale = cfg.reward_weights.opponent_scale;
+    out.reward_flip_reset = cfg.reward_weights.flip_reset;
+    out.reward_double_tap = cfg.reward_weights.double_tap;
+    out.reward_double_tap_goal = cfg.reward_weights.double_tap_goal;
+    out.reward_musty_flick = cfg.reward_weights.musty_flick;
+    out.reward_mechanical_goal = cfg.reward_weights.mechanical_goal;
+    out.reward_air_time = cfg.reward_weights.air_time;
+    out.penalty_spin_without_touch = cfg.penalty_weights.spin_without_touch;
+    out.self_play_pool_fraction = cfg.self_play.pool_fraction;
+    out.pool_sampling = static_cast<uint8_t>(cfg.self_play.pool_sampling);
 
     out.ppo_lr = cfg.ppo.lr;
     out.ppo_policy_lr = cfg.ppo.policy_lr;
@@ -1149,6 +1238,18 @@ DynamicConfig unpack_dynamic_config(const PackedDynamicConfig& packed) {
     cfg.reward_weights.zero_sum = (packed.zero_sum != 0);
     cfg.reward_weights.team_spirit = packed.reward_team_spirit;
     cfg.reward_weights.opponent_scale = packed.reward_opponent_scale;
+    cfg.reward_weights.flip_reset = packed.reward_flip_reset;
+    cfg.reward_weights.double_tap = packed.reward_double_tap;
+    cfg.reward_weights.double_tap_goal = packed.reward_double_tap_goal;
+    cfg.reward_weights.musty_flick = packed.reward_musty_flick;
+    cfg.reward_weights.mechanical_goal = packed.reward_mechanical_goal;
+    cfg.reward_weights.air_time = packed.reward_air_time;
+    cfg.penalty_weights.spin_without_touch = packed.penalty_spin_without_touch;
+    cfg.self_play.pool_fraction = packed.self_play_pool_fraction;
+    cfg.self_play.pool_sampling =
+        packed.pool_sampling <= static_cast<uint8_t>(PoolSampling::Weighted)
+            ? static_cast<PoolSampling>(packed.pool_sampling)
+            : PoolSampling::Uniform;
 
     cfg.ppo.lr = packed.ppo_lr;
     cfg.ppo.policy_lr = packed.ppo_policy_lr;
@@ -1242,6 +1343,14 @@ void apply_dynamic_config(
     reward_cfg.demo.weight = rw.demo;
     reward_cfg.demo.demoed_scale = rw.demoed_scale;
 
+    reward_cfg.flip_reset.weight = rw.flip_reset;
+    reward_cfg.double_tap.weight = rw.double_tap;
+    reward_cfg.double_tap_goal.weight = rw.double_tap_goal;
+    reward_cfg.musty_flick.weight = rw.musty_flick;
+    reward_cfg.mechanical_goal.weight = rw.mechanical_goal;
+    reward_cfg.air_time.weight = rw.air_time;
+    reward_cfg.penalty_spin_without_touch.weight = cfg.penalty_weights.spin_without_touch;
+
     const ZeroSumTermConfig zs{rw.zero_sum, rw.team_spirit, rw.opponent_scale};
     reward_cfg.touch.zero_sum = zs;
     reward_cfg.event.zero_sum = zs;
@@ -1254,6 +1363,13 @@ void apply_dynamic_config(
     reward_cfg.ball_speed.zero_sum = zs;
     reward_cfg.boost_pickup.zero_sum = zs;
     reward_cfg.demo.zero_sum = zs;
+    reward_cfg.flip_reset.zero_sum = zs;
+    reward_cfg.double_tap.zero_sum = zs;
+    reward_cfg.double_tap_goal.zero_sum = zs;
+    reward_cfg.musty_flick.zero_sum = zs;
+    reward_cfg.mechanical_goal.zero_sum = zs;
+    reward_cfg.air_time.zero_sum = zs;
+    reward_cfg.penalty_spin_without_touch.zero_sum = zs;
 
     terminal_cfg.use_timeout = (cfg.self_play.timeout_seconds > 0.0f);
     terminal_cfg.timeout_seconds = cfg.self_play.timeout_seconds;

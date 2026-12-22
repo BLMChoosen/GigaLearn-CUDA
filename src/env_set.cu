@@ -99,6 +99,7 @@ GpuEnvSet::GpuEnvSet(const GpuEnvSetConfig& config)
     rng_states_.allocate(total_cars_sz);
     event_buffers_.allocate(config_.num_envs, config_.cars_per_env);
     detector_buffers_.allocate(config_.num_envs, config_.cars_per_env);
+    reward_term_telemetry_.allocate(1);
 
     d_mutator_weights_.allocate(kNumMutators);
     d_reward_config_.allocate(1);
@@ -148,6 +149,7 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
         d_mutator_weights_.free();
         event_buffers_ = DeviceEventBuffers{};
         detector_buffers_.free();
+        reward_term_telemetry_.free();
         rng_states_.free();
         reset_mask_.free();
         truncated_.free();
@@ -177,6 +179,7 @@ GpuEnvSet& GpuEnvSet::operator=(GpuEnvSet&& other) noexcept {
         rng_states_ = std::move(other.rng_states_);
         event_buffers_ = std::move(other.event_buffers_);
         detector_buffers_ = std::move(other.detector_buffers_);
+        reward_term_telemetry_ = std::move(other.reward_term_telemetry_);
         d_mutator_weights_ = std::move(other.d_mutator_weights_);
         d_reward_config_ = std::move(other.d_reward_config_);
         d_terminal_config_ = std::move(other.d_terminal_config_);
@@ -270,6 +273,7 @@ void GpuEnvSet::reset() {
     reset_mask_.zero_async(stream);
     event_buffers_.zero_async(stream);
     detector_buffers_.zero_async(stream);
+    reward_term_telemetry_.zero_async(stream);
 
     launch_snapshot_pre_step(
         sim_ctx_->GetBallState(),
@@ -344,17 +348,8 @@ void GpuEnvSet::step_core(const int32_t* d_actions, uint32_t tick_skip, bool bui
         reset_mask_.data(),
         stream);
 
-    launch_compute_rewards_fused_device(
-        sim_ctx_->GetArenaState(),
-        sim_ctx_->GetBallState(),
-        sim_ctx_->GetCarState(),
-        counters,
-        d_reward_config_.data(),
-        config_.num_envs,
-        config_.cars_per_env,
-        rewards_.data(),
-        stream);
-
+    // Detector must run BEFORE the reward kernel: the reward kernel consumes the
+    // per-car step events emitted by the detector on this same step.
     launch_update_mechanic_detectors(
         sim_ctx_->GetBallState(),
         sim_ctx_->GetCarState(),
@@ -365,7 +360,21 @@ void GpuEnvSet::step_core(const int32_t* d_actions, uint32_t tick_skip, bool bui
         config_.num_envs,
         config_.cars_per_env,
         effective_tick_skip,
-        stream);
+        stream,
+        detector_buffers_.step_events.data());
+
+    launch_compute_rewards_fused_device(
+        sim_ctx_->GetArenaState(),
+        sim_ctx_->GetBallState(),
+        sim_ctx_->GetCarState(),
+        counters,
+        d_reward_config_.data(),
+        config_.num_envs,
+        config_.cars_per_env,
+        rewards_.data(),
+        stream,
+        detector_buffers_.step_events.data(),
+        reward_term_telemetry_.data());
 
     if (build_post_obs) {
         launch_build_obs(
@@ -461,10 +470,13 @@ void GpuEnvSet::step_and_reset(const int32_t* d_actions, uint32_t tick_skip) {
 }
 
 void GpuEnvSet::reset_mechanic_counters() {
-    if (!detector_buffers_.counters) {
-        return;
+    const cudaStream_t stream = stream_.get();
+    if (detector_buffers_.counters) {
+        launch_zero_mechanic_counters(detector_buffers_.counters.data(), stream);
     }
-    launch_zero_mechanic_counters(detector_buffers_.counters.data(), stream_.get());
+    if (reward_term_telemetry_) {
+        reward_term_telemetry_.zero_async(stream);
+    }
 }
 
 void GpuEnvSet::read_mechanic_counters(MechanicEventCounters& out) const {
@@ -492,6 +504,36 @@ const MechanicDetectorEnvState* GpuEnvSet::d_mechanic_env_state() const noexcept
 
 const MechanicDetectorCarState* GpuEnvSet::d_mechanic_car_state() const noexcept {
     return detector_buffers_.car_state.data();
+}
+
+void GpuEnvSet::reset_reward_term_telemetry() {
+    if (!reward_term_telemetry_) {
+        return;
+    }
+    reward_term_telemetry_.zero_async(stream_.get());
+}
+
+void GpuEnvSet::read_reward_term_telemetry(RewardTermTelemetry& out) const {
+    if (!reward_term_telemetry_) {
+        out = RewardTermTelemetry{};
+        return;
+    }
+    const cudaStream_t stream = stream_.get();
+    GIGALEARN_CUDA_CHECK(cudaMemcpyAsync(
+        &out,
+        reward_term_telemetry_.data(),
+        sizeof(RewardTermTelemetry),
+        cudaMemcpyDeviceToHost,
+        stream));
+    GIGALEARN_CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+RewardTermTelemetry* GpuEnvSet::d_reward_term_telemetry() noexcept {
+    return reward_term_telemetry_.data();
+}
+
+const RewardTermTelemetry* GpuEnvSet::d_reward_term_telemetry() const noexcept {
+    return reward_term_telemetry_.data();
 }
 
 void GpuEnvSet::invalidate_cuda_graph() noexcept {

@@ -15,6 +15,8 @@ constexpr uint32_t kWarpsPerBlock = kBlockSize / 32;  // 4
 using mechanic_detector::kAirDribbleMaxGapTicks;
 using mechanic_detector::kAirDribbleMinTouches;
 using mechanic_detector::kAirMinHeight;
+using mechanic_detector::kAirTimeMaxBallDist;
+using mechanic_detector::kAirTimeMinBallHeight;
 using mechanic_detector::kBackboardHardAbsY;
 using mechanic_detector::kBackboardMinAbsY;
 using mechanic_detector::kBackboardMinZ;
@@ -163,7 +165,8 @@ __global__ void k_update_mechanic_detectors(
     MechanicEventCounters* __restrict__ out_counters,
     uint32_t num_envs,
     uint32_t cars_per_env,
-    uint32_t tick_skip)
+    uint32_t tick_skip,
+    MechanicStepEvents* __restrict__ d_step_events)
 {
     uint64_t local[kNumCounterFields] = {};
 
@@ -173,6 +176,8 @@ __global__ void k_update_mechanic_detectors(
 
     if (active) {
         MechanicDetectorEnvState& es = state.env_state[e];
+        MechanicStepEvents car_events[constants::MAX_CARS_PER_ENV] = {};
+        uint8_t car_team_local[constants::MAX_CARS_PER_ENV] = {};
 
         // Advance env-level timers first; events later in this step refresh them.
         es.team_mech_window[0] = dec_ticks(es.team_mech_window[0], dt);
@@ -245,6 +250,7 @@ __global__ void k_update_mechanic_detectors(
             }
 
             const uint8_t team = team_of_car(cars, car_idx, c);
+            car_team_local[c] = team;
             const uint32_t touch_delta =
                 (d_delta_touches != nullptr) ? d_delta_touches[car_idx] : 0u;
             const bool touch = (touch_delta > 0u);
@@ -254,6 +260,17 @@ __global__ void k_update_mechanic_detectors(
             const float car_x = cars.pos_x[car_idx];
             const float car_y = cars.pos_y[car_idx];
             const float car_z = cars.pos_z[car_idx];
+
+            // --- air_time_step gate (airborne && ball_z >= 250 && dist(car,ball) <= 450) ---
+            if (airborne && ball_z >= kAirTimeMinBallHeight) {
+                const float adx = ball_x - car_x;
+                const float ady = ball_y - car_y;
+                const float adz = ball_z - car_z;
+                const float adist_sq = adx * adx + ady * ady + adz * adz;
+                if (adist_sq <= kAirTimeMaxBallDist * kAirTimeMaxBallDist) {
+                    car_events[c].air_time_step = 1u;
+                }
+            }
 
             bool mechanical_event = false;
 
@@ -277,6 +294,7 @@ __global__ void k_update_mechanic_detectors(
                 const float ang_speed_sq = avx * avx + avy * avy + avz * avz;
                 if (ang_speed_sq >= kSpinMinAngVel * kSpinMinAngVel && no_recent_touch) {
                     local[7] += 1u;
+                    car_events[c].spin_without_touch_step = 1u;
                 }
             }
 
@@ -308,6 +326,7 @@ __global__ void k_update_mechanic_detectors(
                 if (cs.air_dribble_streak >= kAirDribbleMinTouches &&
                     cs.air_dribble_emitted == 0u) {
                     local[0] += 1u;
+                    car_events[c].air_dribble_event = 1u;
                     cs.air_dribble_emitted = 1u;
                     mechanical_event = true;
                 }
@@ -333,6 +352,7 @@ __global__ void k_update_mechanic_detectors(
                     (ball_z >= kFlipResetMinBallHeight) &&
                     restored && cs.flip_reset_cooldown_ticks == 0u) {
                     local[1] += 1u;
+                    car_events[c].flip_reset_event = 1u;
                     cs.flip_reset_cooldown_ticks = kFlipResetCooldownTicks;
                     mechanical_event = true;
                 }
@@ -349,6 +369,7 @@ __global__ void k_update_mechanic_detectors(
                     if (cs.double_tap_stage == 2u) {
                         if (cs.double_tap_cooldown_ticks == 0u) {
                             local[2] += 1u;
+                            car_events[c].double_tap_event = 1u;
                             cs.double_tap_stage = 0u;
                             cs.double_tap_stage_timer = 0u;
                             cs.double_tap_goal_timer = kDoubleTapGoalWindowTicks;
@@ -405,6 +426,7 @@ __global__ void k_update_mechanic_detectors(
                             dv_sq >= kMustyMinBallSpeedDelta * kMustyMinBallSpeedDelta &&
                             dir_ok) {
                             local[4] += 1u;
+                            car_events[c].musty_event = 1u;
                             cs.musty_cooldown_ticks = kMustyCooldownTicks;
                             mechanical_event = true;
                         }
@@ -429,6 +451,11 @@ __global__ void k_update_mechanic_detectors(
             const uint32_t st = static_cast<uint32_t>(scoring_team & 1u);
             if (es.team_mech_window[st] > 0u) {
                 local[5] += 1u;  // mechanical_goals
+                for (uint32_t c = 0; c < cars_per_env; ++c) {
+                    if (car_team_local[c] == st) {
+                        car_events[c].mechanical_goal_event = 1u;
+                    }
+                }
             }
             bool double_tap_goal_counted = false;
             for (uint32_t c = 0; c < cars_per_env; ++c) {
@@ -437,10 +464,18 @@ __global__ void k_update_mechanic_detectors(
                     cs.double_tap_goal_team == st) {
                     if (!double_tap_goal_counted) {
                         local[3] += 1u;  // double_tap_goals
+                        car_events[c].double_tap_goal_event = 1u;
                         double_tap_goal_counted = true;
                     }
                     cs.double_tap_goal_timer = 0u;
                 }
+            }
+        }
+
+        // Overwrite per-car step events for every active car (no stale flags).
+        if (d_step_events != nullptr) {
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                d_step_events[base_car + c] = car_events[c];
             }
         }
 
@@ -600,7 +635,8 @@ void launch_update_mechanic_detectors_raw(
     uint32_t num_envs,
     uint32_t cars_per_env,
     uint32_t tick_skip,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    MechanicStepEvents* d_step_events)
 {
     if (num_envs == 0u) {
         return;
@@ -626,7 +662,8 @@ void launch_update_mechanic_detectors_raw(
         d_counters,
         num_envs,
         cars_per_env,
-        tick_skip);
+        tick_skip,
+        d_step_events);
     GIGALEARN_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -640,7 +677,8 @@ void launch_update_mechanic_detectors(
     uint32_t num_envs,
     uint32_t cars_per_env,
     uint32_t tick_skip,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    MechanicStepEvents* d_step_events)
 {
     if (num_envs == 0u) {
         return;
@@ -663,7 +701,8 @@ void launch_update_mechanic_detectors(
         num_envs,
         cars_per_env,
         tick_skip,
-        stream);
+        stream,
+        d_step_events);
 }
 
 } // namespace gigalearn_cuda

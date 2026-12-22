@@ -61,6 +61,14 @@ public:
     [[nodiscard]] const MechanicDetectorEnvState* d_mechanic_env_state() const noexcept;
     [[nodiscard]] const MechanicDetectorCarState* d_mechanic_car_state() const noexcept;
 
+    // Reward-term telemetry (Phase 5C). Same boundary semantics as mechanic
+    // counters: reset_* is async-zero on the env stream (outside CUDA Graph
+    // capture); read_* is a boundary-only D2H copy + stream sync.
+    void reset_reward_term_telemetry();
+    void read_reward_term_telemetry(RewardTermTelemetry& out) const;
+    [[nodiscard]] RewardTermTelemetry* d_reward_term_telemetry() noexcept;
+    [[nodiscard]] const RewardTermTelemetry* d_reward_term_telemetry() const noexcept;
+
     // Runtime configuration mutators (CUDA Graph safe for weight/config updates)
     void set_state_setter_mode(StateSetterMode mode);
     void set_mutator_weights(const MutatorWeights& weights);
@@ -176,6 +184,7 @@ private:
     DeviceBuffer<curandStatePhilox4_32_10_t> rng_states_;
     DeviceEventBuffers event_buffers_;
     MechanicDetectorBuffers detector_buffers_;
+    DeviceBuffer<RewardTermTelemetry> reward_term_telemetry_;
     DeviceBuffer<float> d_mutator_weights_;
     DeviceBuffer<RewardConfig> d_reward_config_;
     DeviceBuffer<TerminalConfig> d_terminal_config_;

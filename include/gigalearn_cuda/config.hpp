@@ -118,7 +118,27 @@ struct DynamicRewardWeightsConfig {
     bool zero_sum = false;
     float team_spirit = 0.0f;
     float opponent_scale = 1.0f;
+    float flip_reset = 0.0f;
+    float double_tap = 0.0f;
+    float double_tap_goal = 0.0f;
+    float musty_flick = 0.0f;
+    float mechanical_goal = 0.0f;
+    float air_time = 0.0f;
 };
+
+struct DynamicPenaltyWeightsConfig {
+    float spin_without_touch = 0.0f;
+};
+
+enum class PoolSampling : uint8_t {
+    Uniform = 0,
+    Elo = 1,
+    Latest = 2,
+    Weighted = 3
+};
+
+[[nodiscard]] PoolSampling parse_pool_sampling(const std::string& name);
+[[nodiscard]] const char* pool_sampling_name(PoolSampling sampling) noexcept;
 
 struct DynamicPPOConfig {
     double lr = 3e-4;
@@ -142,6 +162,8 @@ struct DynamicSelfPlayConfig {
     int64_t snapshot_interval = 500'000;
     float timeout_seconds = 300.0f;
     float no_touch_timeout = 0.0f;
+    float pool_fraction = 0.0f;
+    PoolSampling pool_sampling = PoolSampling::Uniform;
 };
 
 struct DynamicStructuralMetadata {
@@ -158,6 +180,7 @@ struct DynamicConfig {
     DynamicMutatorWeightsConfig mutator_weights{};
     DynamicReplayBucketWeightsConfig replay_bucket_weights{};
     DynamicRewardWeightsConfig reward_weights{};
+    DynamicPenaltyWeightsConfig penalty_weights{};
     DynamicPPOConfig ppo{};
     DynamicSelfPlayConfig self_play{};
     DynamicStructuralMetadata structural{};
@@ -169,7 +192,8 @@ struct PackedDynamicConfig {
     uint8_t has_config_update = 0;
     uint8_t has_rollback_request = 0;
     uint8_t zero_sum = 0;
-    uint8_t reserved[5] = {};
+    uint8_t reserved[4] = {};
+    uint8_t pool_sampling = 0;
     int64_t rollback_request_id = 0;
     int64_t active_config_version = 1;
 
@@ -196,6 +220,14 @@ struct PackedDynamicConfig {
     float reward_demoed_scale = 0.0f;
     float reward_team_spirit = 0.0f;
     float reward_opponent_scale = 1.0f;
+    float reward_flip_reset = 0.0f;
+    float reward_double_tap = 0.0f;
+    float reward_double_tap_goal = 0.0f;
+    float reward_musty_flick = 0.0f;
+    float reward_mechanical_goal = 0.0f;
+    float reward_air_time = 0.0f;
+    float penalty_spin_without_touch = 0.0f;
+    float self_play_pool_fraction = 0.0f;
 
     double ppo_lr = 3e-4;
     double ppo_policy_lr = -1.0;

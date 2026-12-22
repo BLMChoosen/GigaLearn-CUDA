@@ -11,6 +11,10 @@
 
 namespace gigalearn_cuda {
 
+// Defined in mechanic_detector.cuh; only referenced by pointer here to avoid a
+// circular include between terminal_reward.cuh and mechanic_detector.cuh.
+struct MechanicStepEvents;
+
 struct TerminalConfig {
     bool use_goal_score = true;
     bool terminate_on_oob = false;
@@ -106,6 +110,37 @@ struct DemoRewardConfig {
     ZeroSumTermConfig zero_sum{};
 };
 
+// Phase 5C mechanic/air-time rewards and anti-reward-hacking penalty.
+struct MechanicEventRewardConfig {
+    float weight = 0.0f;
+    ZeroSumTermConfig zero_sum{};
+};
+
+struct AirTimeRewardConfig {
+    float weight = 0.0f;
+    float min_ball_height = 250.0f;
+    float max_ball_dist = 450.0f;
+    ZeroSumTermConfig zero_sum{};
+};
+
+struct SpinWithoutTouchPenaltyConfig {
+    float weight = 0.0f;
+    ZeroSumTermConfig zero_sum{};
+};
+
+// Per-rollout sums of raw weighted reward-term magnitudes (before zero-sum
+// redistribution); penalty reported as a positive magnitude. Zeroed with
+// GpuEnvSet::reset_mechanic_counters() / reset_reward_term_telemetry().
+struct RewardTermTelemetry {
+    float sum_reward_flip_reset = 0.0f;
+    float sum_reward_double_tap = 0.0f;
+    float sum_reward_double_tap_goal = 0.0f;
+    float sum_reward_musty_flick = 0.0f;
+    float sum_reward_mechanical_goal = 0.0f;
+    float sum_reward_air_time = 0.0f;
+    float sum_penalty_spin_without_touch = 0.0f;
+};
+
 struct RewardConfig {
     GoalRewardConfig goal{};
     TouchRewardConfig touch{};
@@ -119,6 +154,13 @@ struct RewardConfig {
     BallSpeedRewardConfig ball_speed{};
     BoostPickupRewardConfig boost_pickup{};
     DemoRewardConfig demo{};
+    MechanicEventRewardConfig flip_reset{};
+    MechanicEventRewardConfig double_tap{};
+    MechanicEventRewardConfig double_tap_goal{};
+    MechanicEventRewardConfig musty_flick{};
+    MechanicEventRewardConfig mechanical_goal{};
+    AirTimeRewardConfig air_time{};
+    SpinWithoutTouchPenaltyConfig penalty_spin_without_touch{};
 
     void apply_global_zero_sum(bool enabled, float team_spirit, float opponent_scale) noexcept {
         const ZeroSumTermConfig zs{enabled, team_spirit, opponent_scale};
@@ -133,6 +175,13 @@ struct RewardConfig {
         ball_speed.zero_sum = zs;
         boost_pickup.zero_sum = zs;
         demo.zero_sum = zs;
+        flip_reset.zero_sum = zs;
+        double_tap.zero_sum = zs;
+        double_tap_goal.zero_sum = zs;
+        musty_flick.zero_sum = zs;
+        mechanical_goal.zero_sum = zs;
+        air_time.zero_sum = zs;
+        penalty_spin_without_touch.zero_sum = zs;
     }
 };
 
@@ -345,7 +394,9 @@ void launch_compute_rewards_fused(
     uint32_t num_envs,
     uint32_t cars_per_env,
     float* d_rewards,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MechanicStepEvents* d_step_events = nullptr,
+    RewardTermTelemetry* d_telemetry = nullptr);
 
 void launch_compute_rewards_fused_device(
     const rocketsim_cuda::ArenaStateSoA& arena,
@@ -356,7 +407,9 @@ void launch_compute_rewards_fused_device(
     uint32_t num_envs,
     uint32_t cars_per_env,
     float* d_rewards,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const MechanicStepEvents* d_step_events = nullptr,
+    RewardTermTelemetry* d_telemetry = nullptr);
 
 void launch_reset_terminal_reward_state_masked(
     const uint8_t* d_mask,

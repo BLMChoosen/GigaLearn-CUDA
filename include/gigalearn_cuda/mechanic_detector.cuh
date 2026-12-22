@@ -113,6 +113,24 @@ struct MechanicEventCounters {
     uint64_t total_goals = 0;               // goals observed by detectors
 };
 
+// Per-car, per-step event flags emitted by the detector kernel (Phase 5C).
+// Fixed buffer [num_envs * cars_per_env]. When a non-null d_step_events pointer is
+// supplied to the detector launcher, every active car's entry is overwritten on
+// every call (no stale flags).
+struct MechanicStepEvents {
+    uint8_t air_dribble_event = 0;        // existing detector event (0/1)
+    uint8_t flip_reset_event = 0;         // 0/1
+    uint8_t double_tap_event = 0;         // 0/1
+    uint8_t double_tap_goal_event = 0;    // 0/1
+    uint8_t musty_event = 0;              // 0/1
+    uint8_t mechanical_goal_event = 0;    // 0/1 (scoring-team cars on a mechanical goal)
+    uint8_t air_time_step = 0;            // 0/1 gated: airborne && ball_z >= 250 && dist(car,ball) <= 450
+    uint8_t spin_without_touch_step = 0;  // 0/1 (same condition as spin_without_touch_pct)
+};
+
+static_assert(sizeof(MechanicStepEvents) == 8,
+              "MechanicStepEvents must stay a compact 8-byte POD payload");
+
 namespace mechanic_detector {
 
 inline constexpr uint32_t kTicksPerSecond = 120;
@@ -159,6 +177,10 @@ inline constexpr uint32_t kSpinTouchGraceTicks = 120;  // 1.0 s
 // --- mechanical_goals ---
 inline constexpr float kMechanicalGoalWindowSeconds = 5.0f;
 inline constexpr uint32_t kMechanicalGoalWindowTicks = 600;  // 5.0 s
+
+// --- air_time reward gate (Phase 5C) ---
+inline constexpr float kAirTimeMinBallHeight = 250.0f;
+inline constexpr float kAirTimeMaxBallDist = 450.0f;
 
 static_assert(kAirDribbleMinTouches == 3, "documented air dribble threshold");
 static_assert(kDoubleTapWindowTicks >= kDoubleTapGoalWindowTicks,
@@ -218,24 +240,29 @@ struct MechanicDetectorBuffers {
     DeviceBuffer<MechanicDetectorEnvState> env_state;
     DeviceBuffer<MechanicDetectorCarState> car_state;
     DeviceBuffer<MechanicEventCounters> counters;
+    DeviceBuffer<MechanicStepEvents> step_events;
 
     void allocate(uint32_t num_envs, uint32_t cars_per_env) {
         env_state.allocate(static_cast<std::size_t>(num_envs));
         car_state.allocate(
             static_cast<std::size_t>(num_envs) * static_cast<std::size_t>(cars_per_env));
         counters.allocate(1);
+        step_events.allocate(
+            static_cast<std::size_t>(num_envs) * static_cast<std::size_t>(cars_per_env));
     }
 
     void zero_async(cudaStream_t stream) {
         env_state.zero_async(stream);
         car_state.zero_async(stream);
         counters.zero_async(stream);
+        step_events.zero_async(stream);
     }
 
     void free() noexcept {
         env_state.free();
         car_state.free();
         counters.free();
+        step_events.free();
     }
 
     [[nodiscard]] MechanicDetectorStateView view() noexcept {
@@ -274,6 +301,8 @@ void launch_zero_mechanic_counters(
 //  - d_prev_ball_vel_x/y/z: optional [num_envs] pre-step ball velocity; when null
 //    the per-env state fallback (updated every step) is used.
 //  - arena: only is_goal / scoring_team are dereferenced (null-safe).
+//  - d_step_events: optional [num_envs * cars_per_env]; when non-null every active
+//    car's entry is overwritten on every call (null-safe).
 void launch_update_mechanic_detectors_raw(
     const rocketsim_cuda::BallStateSoA& ball,
     const rocketsim_cuda::CarStateSoA& cars,
@@ -288,7 +317,8 @@ void launch_update_mechanic_detectors_raw(
     uint32_t num_envs,
     uint32_t cars_per_env,
     uint32_t tick_skip,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    MechanicStepEvents* d_step_events = nullptr);
 
 // Primary entry point used by GpuEnvSet::step_core(): reads delta_touches,
 // delta_goals and prev_ball_vel_* from EventCountersSoA. Must be called after
@@ -303,6 +333,7 @@ void launch_update_mechanic_detectors(
     uint32_t num_envs,
     uint32_t cars_per_env,
     uint32_t tick_skip,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    MechanicStepEvents* d_step_events = nullptr);
 
 } // namespace gigalearn_cuda

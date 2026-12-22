@@ -1,4 +1,5 @@
 #include "gigalearn_cuda/terminal_reward.cuh"
+#include "gigalearn_cuda/mechanic_detector.cuh"
 
 #include <cmath>
 #include <limits>
@@ -9,6 +10,20 @@ namespace gigalearn_cuda {
 namespace {
 
 constexpr uint32_t kBlockSize = 128;
+constexpr uint32_t kWarpsPerBlock = kBlockSize / 32;  // 4
+constexpr uint32_t kNumTelemetryFields = 7;
+
+__host__ __device__ __forceinline__ bool has_active_mechanic_reward_terms(
+    const RewardConfig& config) noexcept
+{
+    return config.flip_reset.weight != 0.0f ||
+           config.double_tap.weight != 0.0f ||
+           config.double_tap_goal.weight != 0.0f ||
+           config.musty_flick.weight != 0.0f ||
+           config.mechanical_goal.weight != 0.0f ||
+           config.air_time.weight != 0.0f ||
+           config.penalty_spin_without_touch.weight != 0.0f;
+}
 
 void validate_event_counters_car_buffers(const EventCountersSoA& counters, const char* fn_name) {
     if (!counters.prev_total_touches || !counters.prev_total_shots ||
@@ -420,6 +435,80 @@ __device__ __forceinline__ void accumulate_reward_term(
     }
 }
 
+__device__ __forceinline__ void accumulate_binary_reward(
+    float (&total_reward)[constants::MAX_CARS_PER_ENV],
+    const float (&raw)[constants::MAX_CARS_PER_ENV],
+    const uint8_t (&car_team)[constants::MAX_CARS_PER_ENV],
+    const uint32_t (&count_team)[2],
+    uint32_t cars_per_env,
+    float weight,
+    const ZeroSumTermConfig& zs,
+    bool subtract,
+    float* telemetry_slot)
+{
+    if (subtract) {
+        float term[constants::MAX_CARS_PER_ENV] = {};
+        for (uint32_t c = 0; c < cars_per_env; ++c) {
+            term[c] = -raw[c];
+        }
+        accumulate_reward_term(
+            total_reward, term, car_team, count_team, cars_per_env, weight, zs);
+    } else {
+        accumulate_reward_term(
+            total_reward, raw, car_team, count_team, cars_per_env, weight, zs);
+    }
+    if (telemetry_slot != nullptr) {
+        float sum = 0.0f;
+        for (uint32_t c = 0; c < cars_per_env; ++c) {
+            sum += weight * raw[c];
+        }
+        *telemetry_slot += sum;
+    }
+}
+
+__device__ __forceinline__ void reduce_and_atomic_add_telemetry(
+    const float (&local)[kNumTelemetryFields],
+    float (&warp_sums)[kNumTelemetryFields][kWarpsPerBlock],
+    RewardTermTelemetry* __restrict__ d_telemetry)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int f = 0; f < static_cast<int>(kNumTelemetryFields); ++f) {
+        float v = local[f];
+        v += __shfl_down_sync(0xffffffffu, v, 16);
+        v += __shfl_down_sync(0xffffffffu, v, 8);
+        v += __shfl_down_sync(0xffffffffu, v, 4);
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (lane == 0u) {
+            warp_sums[f][warp] = v;
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < kNumTelemetryFields) {
+        const int f = static_cast<int>(threadIdx.x);
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0; w < kWarpsPerBlock; ++w) {
+            sum += warp_sums[f][w];
+        }
+        if (sum != 0.0f) {
+            switch (f) {
+            case 0: atomicAdd(&d_telemetry->sum_reward_flip_reset, sum); break;
+            case 1: atomicAdd(&d_telemetry->sum_reward_double_tap, sum); break;
+            case 2: atomicAdd(&d_telemetry->sum_reward_double_tap_goal, sum); break;
+            case 3: atomicAdd(&d_telemetry->sum_reward_musty_flick, sum); break;
+            case 4: atomicAdd(&d_telemetry->sum_reward_mechanical_goal, sum); break;
+            case 5: atomicAdd(&d_telemetry->sum_reward_air_time, sum); break;
+            case 6: atomicAdd(&d_telemetry->sum_penalty_spin_without_touch, sum); break;
+            default: break;
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void compute_rewards_fused_env(
     uint32_t e,
     const rocketsim_cuda::ArenaStateSoA& arena,
@@ -428,7 +517,9 @@ __device__ __forceinline__ void compute_rewards_fused_env(
     const EventCountersSoA& counters,
     const RewardConfig& config,
     uint32_t cars_per_env,
-    float* __restrict__ d_rewards)
+    float* __restrict__ d_rewards,
+    const MechanicStepEvents* __restrict__ d_step_events,
+    float* __restrict__ local_telemetry)
 {
     const uint32_t base_car = e * cars_per_env;
     uint8_t car_team[constants::MAX_CARS_PER_ENV] = {};
@@ -781,6 +872,97 @@ __device__ __forceinline__ void compute_rewards_fused_env(
             config.demo.weight, config.demo.zero_sum);
     }
 
+    // 13-19. Phase 5C mechanic-event rewards, air-time and spin penalty.
+    // All step flags come from the detector kernel (single source of truth).
+    if (d_step_events != nullptr) {
+        const MechanicStepEvents* __restrict__ ev = d_step_events + base_car;
+
+        // 13. FlipResetReward
+        if (config.flip_reset.weight != 0.0f) {
+            float raw[constants::MAX_CARS_PER_ENV] = {};
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                raw[c] = (ev[c].flip_reset_event != 0u) ? 1.0f : 0.0f;
+            }
+            accumulate_binary_reward(
+                total_reward, raw, car_team, count_team, cars_per_env,
+                config.flip_reset.weight, config.flip_reset.zero_sum, false,
+                (local_telemetry != nullptr) ? &local_telemetry[0] : nullptr);
+        }
+
+        // 14. DoubleTapReward
+        if (config.double_tap.weight != 0.0f) {
+            float raw[constants::MAX_CARS_PER_ENV] = {};
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                raw[c] = (ev[c].double_tap_event != 0u) ? 1.0f : 0.0f;
+            }
+            accumulate_binary_reward(
+                total_reward, raw, car_team, count_team, cars_per_env,
+                config.double_tap.weight, config.double_tap.zero_sum, false,
+                (local_telemetry != nullptr) ? &local_telemetry[1] : nullptr);
+        }
+
+        // 15. DoubleTapGoalReward
+        if (config.double_tap_goal.weight != 0.0f) {
+            float raw[constants::MAX_CARS_PER_ENV] = {};
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                raw[c] = (ev[c].double_tap_goal_event != 0u) ? 1.0f : 0.0f;
+            }
+            accumulate_binary_reward(
+                total_reward, raw, car_team, count_team, cars_per_env,
+                config.double_tap_goal.weight, config.double_tap_goal.zero_sum, false,
+                (local_telemetry != nullptr) ? &local_telemetry[2] : nullptr);
+        }
+
+        // 16. MustyFlickReward
+        if (config.musty_flick.weight != 0.0f) {
+            float raw[constants::MAX_CARS_PER_ENV] = {};
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                raw[c] = (ev[c].musty_event != 0u) ? 1.0f : 0.0f;
+            }
+            accumulate_binary_reward(
+                total_reward, raw, car_team, count_team, cars_per_env,
+                config.musty_flick.weight, config.musty_flick.zero_sum, false,
+                (local_telemetry != nullptr) ? &local_telemetry[3] : nullptr);
+        }
+
+        // 17. MechanicalGoalReward
+        if (config.mechanical_goal.weight != 0.0f) {
+            float raw[constants::MAX_CARS_PER_ENV] = {};
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                raw[c] = (ev[c].mechanical_goal_event != 0u) ? 1.0f : 0.0f;
+            }
+            accumulate_binary_reward(
+                total_reward, raw, car_team, count_team, cars_per_env,
+                config.mechanical_goal.weight, config.mechanical_goal.zero_sum, false,
+                (local_telemetry != nullptr) ? &local_telemetry[4] : nullptr);
+        }
+
+        // 18. AirTimeReward (gate already baked into step_events.air_time_step)
+        if (config.air_time.weight != 0.0f) {
+            float raw[constants::MAX_CARS_PER_ENV] = {};
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                raw[c] = (ev[c].air_time_step != 0u) ? 1.0f : 0.0f;
+            }
+            accumulate_binary_reward(
+                total_reward, raw, car_team, count_team, cars_per_env,
+                config.air_time.weight, config.air_time.zero_sum, false,
+                (local_telemetry != nullptr) ? &local_telemetry[5] : nullptr);
+        }
+
+        // 19. SpinWithoutTouchPenalty (subtracted; telemetry is positive magnitude)
+        if (config.penalty_spin_without_touch.weight != 0.0f) {
+            float raw[constants::MAX_CARS_PER_ENV] = {};
+            for (uint32_t c = 0; c < cars_per_env; ++c) {
+                raw[c] = (ev[c].spin_without_touch_step != 0u) ? 1.0f : 0.0f;
+            }
+            accumulate_binary_reward(
+                total_reward, raw, car_team, count_team, cars_per_env,
+                config.penalty_spin_without_touch.weight,
+                config.penalty_spin_without_touch.zero_sum, true,
+                (local_telemetry != nullptr) ? &local_telemetry[6] : nullptr);
+        }
+    }
+
     for (uint32_t c = 0; c < cars_per_env; ++c) {
         d_rewards[base_car + c] = total_reward[c];
     }
@@ -794,15 +976,23 @@ __global__ void k_compute_rewards_fused(
     RewardConfig config,
     uint32_t num_envs,
     uint32_t cars_per_env,
-    float* __restrict__ d_rewards)
+    float* __restrict__ d_rewards,
+    const MechanicStepEvents* __restrict__ d_step_events,
+    RewardTermTelemetry* __restrict__ d_telemetry)
 {
+    __shared__ float telemetry_warp_sums[kNumTelemetryFields][kWarpsPerBlock];
     const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= num_envs) {
-        return;
+    float local_telemetry[kNumTelemetryFields] = {};
+    if (e < num_envs) {
+        compute_rewards_fused_env(
+            e, arena, ball, cars, counters, config, cars_per_env, d_rewards,
+            d_step_events,
+            (d_telemetry != nullptr) ? local_telemetry : nullptr);
     }
-
-    compute_rewards_fused_env(
-        e, arena, ball, cars, counters, config, cars_per_env, d_rewards);
+    if (d_telemetry != nullptr && d_step_events != nullptr &&
+        has_active_mechanic_reward_terms(config)) {
+        reduce_and_atomic_add_telemetry(local_telemetry, telemetry_warp_sums, d_telemetry);
+    }
 }
 
 __global__ void k_compute_rewards_fused_device(
@@ -813,16 +1003,24 @@ __global__ void k_compute_rewards_fused_device(
     const RewardConfig* __restrict__ d_config,
     uint32_t num_envs,
     uint32_t cars_per_env,
-    float* __restrict__ d_rewards)
+    float* __restrict__ d_rewards,
+    const MechanicStepEvents* __restrict__ d_step_events,
+    RewardTermTelemetry* __restrict__ d_telemetry)
 {
+    __shared__ float telemetry_warp_sums[kNumTelemetryFields][kWarpsPerBlock];
     const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= num_envs) {
-        return;
-    }
-
     const RewardConfig config = *d_config;
-    compute_rewards_fused_env(
-        e, arena, ball, cars, counters, config, cars_per_env, d_rewards);
+    float local_telemetry[kNumTelemetryFields] = {};
+    if (e < num_envs) {
+        compute_rewards_fused_env(
+            e, arena, ball, cars, counters, config, cars_per_env, d_rewards,
+            d_step_events,
+            (d_telemetry != nullptr) ? local_telemetry : nullptr);
+    }
+    if (d_telemetry != nullptr && d_step_events != nullptr &&
+        has_active_mechanic_reward_terms(config)) {
+        reduce_and_atomic_add_telemetry(local_telemetry, telemetry_warp_sums, d_telemetry);
+    }
 }
 
 __global__ void k_reset_terminal_reward_state_masked(
@@ -1087,7 +1285,9 @@ void launch_compute_rewards_fused(
     uint32_t num_envs,
     uint32_t cars_per_env,
     float* d_rewards,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const MechanicStepEvents* d_step_events,
+    RewardTermTelemetry* d_telemetry)
 {
     if (num_envs == 0) {
         return;
@@ -1151,6 +1351,10 @@ void launch_compute_rewards_fused(
         throw std::invalid_argument(
             "launch_compute_rewards_fused: delta_demos/prev_is_demoed/cars.is_demoed must be non-null when demo is active");
     }
+    if (has_active_mechanic_reward_terms(config) && !d_step_events) {
+        throw std::invalid_argument(
+            "launch_compute_rewards_fused: d_step_events must be non-null when mechanic/air_time/penalty rewards are active");
+    }
 
     const uint32_t grid_size = (num_envs + kBlockSize - 1U) / kBlockSize;
     k_compute_rewards_fused<<<grid_size, kBlockSize, 0, stream>>>(
@@ -1161,7 +1365,9 @@ void launch_compute_rewards_fused(
         config,
         num_envs,
         cars_per_env,
-        d_rewards);
+        d_rewards,
+        d_step_events,
+        d_telemetry);
     GIGALEARN_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1174,7 +1380,9 @@ void launch_compute_rewards_fused_device(
     uint32_t num_envs,
     uint32_t cars_per_env,
     float* d_rewards,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const MechanicStepEvents* d_step_events,
+    RewardTermTelemetry* d_telemetry)
 {
     if (num_envs == 0) {
         return;
@@ -1215,7 +1423,9 @@ void launch_compute_rewards_fused_device(
         d_config,
         num_envs,
         cars_per_env,
-        d_rewards);
+        d_rewards,
+        d_step_events,
+        d_telemetry);
     GIGALEARN_CUDA_CHECK(cudaGetLastError());
 }
 
