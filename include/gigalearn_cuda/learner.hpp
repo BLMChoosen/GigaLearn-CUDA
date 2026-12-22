@@ -2,7 +2,9 @@
 
 #include "gigalearn_cuda/env_set.cuh"
 #include "gigalearn_cuda/experience_buffer.hpp"
+#include "gigalearn_cuda/policy_version_manager.hpp"
 #include "gigalearn_cuda/ppo_learner.hpp"
+#include "gigalearn_cuda/rocketsimvis_sender.hpp"
 #include "gigalearn_cuda/torch_env_view.hpp"
 #include "gigalearn_cuda/welford_stat.hpp"
 
@@ -23,6 +25,11 @@ struct LearnerConfig {
     float max_obs_mean_range = 3.0f;
     bool normalize_rewards = false;
     bool trunc_bootstrap = true;
+    bool use_cuda_graph = false;
+    PolicyVersionConfig policy_versions{};
+    int32_t render_env_idx = -1;
+    RocketSimVisConfig render_config{};
+    double render_fps = 15.0;
     std::filesystem::path save_path{};
     std::filesystem::path resume_path{};
     int64_t log_interval_updates = 1;
@@ -44,6 +51,11 @@ struct TrainSummary {
     float clip_fraction = 0.0f;
     double vram_allocated_mb = 0.0;
     double vram_driver_used_mb = 0.0;
+    float amp_scale = 1.0f;
+    int64_t amp_overflow_skips = 0;
+    float elo_rating = 1000.0f;
+    float win_rate = -1.0f;
+    bool has_elo = false;
 };
 
 class Learner {
@@ -66,6 +78,12 @@ public:
     [[nodiscard]] const GpuEnvSet& env_set() const noexcept { return *env_set_; }
     [[nodiscard]] PPOLearner& ppo() noexcept { return *ppo_; }
     [[nodiscard]] const PPOLearner& ppo() const noexcept { return *ppo_; }
+    [[nodiscard]] PolicyVersionManager* policy_version_manager() noexcept {
+        return policy_version_manager_.get();
+    }
+    [[nodiscard]] const PolicyVersionManager* policy_version_manager() const noexcept {
+        return policy_version_manager_.get();
+    }
     [[nodiscard]] int64_t current_update() const noexcept { return current_update_; }
     [[nodiscard]] int64_t global_steps() const noexcept { return global_steps_; }
     [[nodiscard]] int64_t env_steps() const noexcept { return env_steps_; }
@@ -82,6 +100,9 @@ private:
     std::unique_ptr<WelfordStat> return_stat_;
     std::unique_ptr<BatchedWelfordStat> obs_stat_;
     std::unique_ptr<PPOLearner> ppo_;
+    std::unique_ptr<ModelSet> frozen_opponent_models_;
+    std::unique_ptr<PolicyVersionManager> policy_version_manager_;
+    std::unique_ptr<RocketSimVisSender> vis_sender_;
 
     int64_t current_update_ = 0;
     int64_t global_steps_ = 0;

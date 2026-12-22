@@ -1,5 +1,6 @@
 #include "gigalearn_cuda/learner.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -44,6 +45,27 @@ struct CliOptions {
 
     bool normalize_obs = false;
     bool normalize_rew = false;
+
+    bool use_cuda_graph = false;
+    std::string amp_mode = "none";
+
+    bool save_versions = false;
+    std::filesystem::path versions_dir;
+    int64_t version_every_steps = 500'000;
+    int64_t version_every_updates = 0;
+    int max_versions = 16;
+    bool self_play = false;
+    float self_play_chance = 0.25f;
+
+    bool elo = false;
+    int64_t elo_interval = 16;
+    uint32_t elo_envs = 64;
+    int64_t elo_steps = 128;
+
+    int32_t render_env = -1;
+    std::string render_host = "127.0.0.1";
+    uint16_t render_port = 9273;
+    double render_fps = 15.0;
 
     float timeout_seconds = 300.0f;
     float no_touch_timeout = 0.0f;
@@ -90,6 +112,24 @@ void print_help(const char* argv0) {
         << "  --shared-head                Enable shared MLP backbone before policy/critic\n"
         << "  --normalize-obs              Enable GPU Welford observation normalization\n"
         << "  --normalize-rew              Enable GPU Welford return standardization\n"
+        << "  --cuda-graph                 Enable monolithic 1-step CUDA Graph rollout capture\n"
+        << "  --no-cuda-graph              Disable CUDA Graph rollout capture (eager, default)\n"
+        << "  --amp <none|fp16|bf16>       Mixed precision Tensor Cores mode (default: none)\n"
+        << "  --save-versions              Persist historical policy snapshots to disk\n"
+        << "  --versions-dir <dir>         Directory for saved policy versions\n"
+        << "  --version-every-steps <S>    Save/add version every S global steps (default: 500000)\n"
+        << "  --version-every-updates <U>  Save/add version every U updates (>0 overrides steps)\n"
+        << "  --max-versions <M>           Maximum retained historical versions (default: 16)\n"
+        << "  --self-play                  Enable self-play against frozen historical policies\n"
+        << "  --self-play-chance <P>       Probability of self-play update in [0,1] (default: 0.25)\n"
+        << "  --elo                        Enable GPU skill/ELO evaluation against old versions\n"
+        << "  --elo-interval <U>           Run ELO matches every U updates (default: 16)\n"
+        << "  --elo-envs <N>               Parallel arenas for ELO evaluation (default: 64)\n"
+        << "  --elo-steps <S>              Steps per ELO evaluation burst (default: 128)\n"
+        << "  --render-env <idx>           Stream single env_idx via UDP to RocketSimVis (-1=off)\n"
+        << "  --render-host <ip>           RocketSimVis UDP target host (default: 127.0.0.1)\n"
+        << "  --render-port <port>         RocketSimVis UDP target port (default: 9273)\n"
+        << "  --render-fps <fps>           RocketSimVis UDP send rate cap in FPS (default: 15.0)\n"
         << "  --timeout-seconds <sec>      Episode timeout in sim seconds (default: 300.0)\n"
         << "  --no-touch-timeout <sec>     No-touch timeout in seconds (0=disabled, default: 0.0)\n"
         << "  --state-setter <mode>        kickoff|fuzzed|random (default: kickoff)\n"
@@ -225,6 +265,88 @@ CliOptions parse_cli(int argc, char** argv) {
             opts.normalize_obs = true;
         } else if (arg == "--normalize-rew") {
             opts.normalize_rew = true;
+        } else if (arg == "--cuda-graph") {
+            opts.use_cuda_graph = true;
+        } else if (arg == "--no-cuda-graph") {
+            opts.use_cuda_graph = false;
+        } else if (arg == "--amp") {
+            opts.amp_mode = next_arg(i, argc, argv, arg);
+        } else if (arg == "--save-versions") {
+            opts.save_versions = true;
+        } else if (arg == "--versions-dir") {
+            opts.versions_dir = next_arg(i, argc, argv, arg);
+            if (opts.versions_dir.empty()) {
+                throw std::invalid_argument("--versions-dir path cannot be empty");
+            }
+        } else if (arg == "--version-every-steps") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 0) {
+                throw std::invalid_argument("--version-every-steps must be >= 0");
+            }
+            opts.version_every_steps = v;
+        } else if (arg == "--version-every-updates") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 0) {
+                throw std::invalid_argument("--version-every-updates must be >= 0");
+            }
+            opts.version_every_updates = v;
+        } else if (arg == "--max-versions") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1) {
+                throw std::invalid_argument("--max-versions must be >= 1");
+            }
+            opts.max_versions = static_cast<int>(v);
+        } else if (arg == "--self-play") {
+            opts.self_play = true;
+        } else if (arg == "--self-play-chance") {
+            const float p = parse_f32(next_arg(i, argc, argv, arg), arg);
+            if (!std::isfinite(p) || p < 0.0f || p > 1.0f) {
+                throw std::invalid_argument("--self-play-chance must be in [0, 1]");
+            }
+            opts.self_play_chance = p;
+        } else if (arg == "--elo") {
+            opts.elo = true;
+        } else if (arg == "--elo-interval") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1) {
+                throw std::invalid_argument("--elo-interval must be >= 1");
+            }
+            opts.elo_interval = v;
+        } else if (arg == "--elo-envs") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1) {
+                throw std::invalid_argument("--elo-envs must be >= 1");
+            }
+            opts.elo_envs = static_cast<uint32_t>(v);
+        } else if (arg == "--elo-steps") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1) {
+                throw std::invalid_argument("--elo-steps must be >= 1");
+            }
+            opts.elo_steps = v;
+        } else if (arg == "--render-env") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < -1) {
+                throw std::invalid_argument("--render-env must be >= -1");
+            }
+            opts.render_env = static_cast<int32_t>(v);
+        } else if (arg == "--render-host") {
+            opts.render_host = next_arg(i, argc, argv, arg);
+            if (opts.render_host.empty()) {
+                throw std::invalid_argument("--render-host cannot be empty");
+            }
+        } else if (arg == "--render-port") {
+            const int64_t v = parse_i64(next_arg(i, argc, argv, arg), arg);
+            if (v < 1 || v > 65535) {
+                throw std::invalid_argument("--render-port must be in [1, 65535]");
+            }
+            opts.render_port = static_cast<uint16_t>(v);
+        } else if (arg == "--render-fps") {
+            const double v = parse_f64(next_arg(i, argc, argv, arg), arg);
+            if (!std::isfinite(v) || v < 0.0) {
+                throw std::invalid_argument("--render-fps must be finite and >= 0");
+            }
+            opts.render_fps = v;
         } else if (arg == "--timeout-seconds") {
             opts.timeout_seconds = parse_f32(next_arg(i, argc, argv, arg), arg);
         } else if (arg == "--no-touch-timeout") {
@@ -327,9 +449,27 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
     cfg.normalize_obs = opts.normalize_obs;
     cfg.normalize_rewards = opts.normalize_rew;
     cfg.trunc_bootstrap = true;
+    cfg.use_cuda_graph = opts.use_cuda_graph;
     cfg.save_path = opts.save_dir;
     cfg.resume_path = opts.resume_dir;
     cfg.log_interval_updates = opts.log_interval;
+
+    cfg.policy_versions.save_versions = opts.save_versions;
+    cfg.policy_versions.versions_dir = opts.versions_dir;
+    cfg.policy_versions.steps_per_version = opts.version_every_steps;
+    cfg.policy_versions.updates_per_version = opts.version_every_updates;
+    cfg.policy_versions.max_old_versions = opts.max_versions;
+    cfg.policy_versions.train_against_old = opts.self_play;
+    cfg.policy_versions.train_against_old_chance = opts.self_play_chance;
+    cfg.policy_versions.skill.enabled = opts.elo;
+    cfg.policy_versions.skill.update_interval = opts.elo_interval;
+    cfg.policy_versions.skill.num_envs = opts.elo_envs;
+    cfg.policy_versions.skill.eval_steps = opts.elo_steps;
+
+    cfg.render_env_idx = opts.render_env;
+    cfg.render_config.host = opts.render_host;
+    cfg.render_config.port = opts.render_port;
+    cfg.render_fps = opts.render_fps;
 
     cfg.env_config.num_envs = num_envs;
     cfg.env_config.cars_per_env = cars_per_env;
@@ -359,6 +499,7 @@ gigalearn_cuda::LearnerConfig build_learner_config(const CliOptions& opts) {
     cfg.ppo.ent_coef = opts.ent_coef;
     cfg.ppo.vf_coef = opts.vf_coef;
     cfg.ppo.max_grad_norm = opts.max_grad_norm;
+    cfg.ppo.amp_mode = gigalearn_cuda::parse_amp_mode(opts.amp_mode);
     if (cfg.normalize_rewards) {
         cfg.ppo.reward_clip_range = 10.0f;
     }
@@ -406,8 +547,20 @@ int main(int argc, char** argv) {
                   << " | total_touches=" << summary.total_touches
                   << " | total_goals=" << summary.total_goals
                   << " | last_sps_train=" << static_cast<long long>(summary.sps_train)
-                  << " | last_mean_reward=" << summary.mean_reward
-                  << '\n';
+                  << " | last_mean_reward=" << summary.mean_reward;
+        if (cfg.ppo.amp_mode == gigalearn_cuda::AmpMode::Fp16) {
+            std::cout << " | amp_scale=" << summary.amp_scale
+                      << " | amp_overflow_skips=" << summary.amp_overflow_skips;
+        }
+        if (summary.has_elo) {
+            std::cout << " | elo=" << summary.elo_rating;
+            if (summary.win_rate >= 0.0f) {
+                std::cout << " | win_rate=" << (summary.win_rate * 100.0f) << "%";
+            } else {
+                std::cout << " | win_rate=n/a";
+            }
+        }
+        std::cout << '\n';
         return EXIT_SUCCESS;
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << '\n';
