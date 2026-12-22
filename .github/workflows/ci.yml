@@ -181,7 +181,7 @@ jobs:
           cmake --build --preset linux-x64-ninja-release-torch -j"$(nproc)"
 
   # ---------------------------------------------------------------------------
-  # Job 4: Hosted Linux Python tool tests (Phase 5B replay/ID/BC tooling)
+  # Job 4: Hosted Linux Python tool tests (Phase 5B replay/ID/BC + Phase 5C supervisor/pool/config tooling)
   #
   # CPU-only and dataset-free: uses fixtures/synthetic data, numpy, pytest and a
   # CPU PyTorch wheel (the imitation tools import torch on CPU; no GPU needed).

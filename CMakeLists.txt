@@ -416,6 +416,28 @@ if(GIGALEARN_BUILD_TESTS)
         endif()
         add_test(NAME gigalearn_cuda_phase5 COMMAND gigalearn_cuda_phase5)
 
+        add_executable(gigalearn_cuda_phase5c
+            tests/test_phase5c.cu
+        )
+        target_link_libraries(gigalearn_cuda_phase5c
+            PRIVATE
+                GigaLearn::CUDA
+        )
+        if(MSVC)
+            target_compile_options(gigalearn_cuda_phase5c
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler -Xcompiler=/utf-8,/permissive-,/Zc:__cplusplus,/EHsc>
+            )
+        else()
+            target_compile_options(gigalearn_cuda_phase5c
+                PRIVATE
+                    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-Wall,-Wextra,-fPIC>
+            )
+        endif()
+        add_test(NAME gigalearn_cuda_phase5c COMMAND gigalearn_cuda_phase5c)
+
         add_executable(gigalearn_cuda_vis_test
             tests/test_vis_sender.cpp
         )
@@ -519,6 +541,27 @@ if(GIGALEARN_BUILD_TESTS)
             endif()
             gigalearn_copy_torch_dlls(gigalearn_cuda_phase5b_torch)
             add_test(NAME gigalearn_cuda_phase5b_torch COMMAND gigalearn_cuda_phase5b_torch)
+
+            add_executable(gigalearn_cuda_phase5c_torch
+                tests/test_phase5c_torch.cpp
+            )
+            target_link_libraries(gigalearn_cuda_phase5c_torch
+                PRIVATE
+                    GigaLearn::Torch
+            )
+            if(MSVC)
+                target_compile_options(gigalearn_cuda_phase5c_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:/std:c++20 /utf-8 /permissive- /Zc:__cplusplus /EHsc /bigobj>
+                )
+            else()
+                target_compile_options(gigalearn_cuda_phase5c_torch
+                    PRIVATE
+                        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fPIC>
+                )
+            endif()
+            gigalearn_copy_torch_dlls(gigalearn_cuda_phase5c_torch)
+            add_test(NAME gigalearn_cuda_phase5c_torch COMMAND gigalearn_cuda_phase5c_torch)
         endif()
     endif()
 endif()
